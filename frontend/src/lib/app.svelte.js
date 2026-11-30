@@ -101,6 +101,9 @@ export const extendRecurrences = () => serial(async () => {
 // campos que ele mudou na regra (como em editar "todas"). Gravação `auto`: se alguém mexeu nelas, fica a de lá, sem aviso.
 // O `generated_until` da base é o da última versão vinda do SERVIDOR (db.saveMany, `sgu`), e não o da cópia local: se
 // este aparelho estendeu sem rede antes da ação, as datas que ele mesmo gerou também nasceram lá, com outro id.
+// Issue #39: roda também sem conflito, quando a edição foi confirmada num aparelho que já tinha estendido sozinho (o outro
+// pode ter gerado as mesmas datas no mesmo dia; ver db.settle). Aí `base.had` são os lançamentos que este aparelho já
+// tinha: a ação já passou por eles, e só os que chegaram depois (os do outro aparelho) são acertados.
 // Só depois de uma sincronização completa. Se a edição acabou em aviso (a regra mudou de novo), não há o que completar.
 const SHARED = ['description', 'amount_cents', 'account_id', 'category_id'];
 const sweepMerged = () => serial(async () => {
@@ -116,7 +119,7 @@ const sweepMerged = () => serial(async () => {
     const moved = ['frequency', 'interval_n', 'start_date'].some((k) => rec[k] !== base[k]);
     const shared = Object.fromEntries(SHARED.filter((k) => (rec[k] ?? null) !== (base[k] ?? null)).map((k) => [k, rec[k]]));
     for (const t of txs) {
-      if (t.recurrence_id !== id || t.status !== 'pending' || t.date <= (base.generated_until ?? '')) continue;
+      if (t.recurrence_id !== id || t.status !== 'pending' || t.date <= (base.generated_until ?? '') || base.had?.includes(t.id)) continue;
       if (beyond(rec, t) || (moved && nextOccurrence(rec, t.date) !== t.date)) items.push(del('transaction', t.id));
       else if (Object.keys(shared).some((k) => (t[k] ?? null) !== shared[k])) items.push(put('transaction', t.id, { ...doc(t), ...shared }));
     }

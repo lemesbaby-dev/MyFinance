@@ -149,7 +149,9 @@ export function saveMany(items) {
       }
       const seq = await wrap(s.outbox.add(op));
       if (rev !== undefined) bases[seq] = rev;
-      if (!del && !auto && kind === 'recurrence' && cur && rev !== undefined) docs[seq] = { data: { ...cur.data, generated_until: sgu }, multi: items.length > 1 };
+      // `ext` (issue #39): este aparelho já tinha estendido a repetição por conta própria (o `generated_until` da cópia
+      // local não é o da última versão vinda do servidor). Marca só local, como o resto de `basedocs`. Ver settle.
+      if (!del && !auto && kind === 'recurrence' && cur && rev !== undefined) docs[seq] = { data: { ...cur.data, generated_until: sgu }, multi: items.length > 1, ...(sgu !== (cur.data.generated_until ?? null) && { ext: true }) };
     }
     s.meta.put({ key: 'bases', value: bases });
     s.meta.put({ key: 'basedocs', value: docs });
@@ -182,8 +184,19 @@ export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = fals
     const bases = await getBases(s.meta);
     const docs = await getDocs(s.meta);
     const ops = acked.length || keep.length ? await wrap(s.outbox.getAll()) : [];
+    const merged = (await wrap(s.meta.get('merged')))?.value ?? {};
     if (acked.length) {
       for (const a of acked) {
+        // Issue #39. Edição de repetição confirmada (sem `stale`) num aparelho que já a tinha estendido sozinho: se outro
+        // aparelho gerou as mesmas datas no mesmo dia, a regravação automática daqui chegou igual à do servidor e não houve
+        // conflito nenhum, mas as ocorrências de lá (as daqui voltam `conflict` e são descartadas) não receberam a ação.
+        // Fica em `merged` para o app completar depois do pull, como no conflito falso. `had`: os lançamentos que este
+        // aparelho já tinha depois do corte; a ação já passou por eles e o acerto não toca neles (aparelho só: não faz nada).
+        if (a.kind === 'recurrence' && docs[a.seq]?.ext && !merged[a.id]) {
+          const base = docs[a.seq].data;
+          const had = (await wrap(s.entities.index('kind').getAll('transaction'))).filter((r) => r.data.recurrence_id === a.id && r.data.date > (base.generated_until ?? '')).map((r) => r.id);
+          merged[a.id] = { ...base, had };
+        }
         for (const o of ops) if (o.seq > a.seq && o.kind === a.kind && o.id === a.id) a.rev === undefined ? delete bases[o.seq] : (bases[o.seq] = a.rev);
         const cur = await wrap(s.entities.get([a.kind, a.id]));
         if (cur) s.entities.put({ ...cur, rev: a.rev });
@@ -191,7 +204,6 @@ export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = fals
     }
     stale.forEach(({ kind, id, rev, data }) => s.entities.put({ kind, id, data, rev }));
     if (keep.length) {
-      const merged = (await wrap(s.meta.get('merged')))?.value ?? {};
       const first = new Set();
       for (const k of keep) {
         if (docs[k.seq]?.data) merged[k.id] ??= docs[k.seq].data;
@@ -207,8 +219,8 @@ export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = fals
         const cur = await wrap(s.entities.get([k.kind, k.id]));
         if (cur) s.entities.put({ ...cur, data: later(cur.data), rev: k.rev });
       }
-      s.meta.put({ key: 'merged', value: merged });
     }
+    if (Object.keys(merged).length) s.meta.put({ key: 'merged', value: merged });
     seqs.forEach((q) => (s.outbox.delete(q), delete bases[q], delete docs[q]));
     s.meta.put({ key: 'bases', value: bases });
     s.meta.put({ key: 'basedocs', value: docs });
