@@ -39,9 +39,11 @@ function fakeServer() {
         const row = s.rows.get(k);
         const res = (status, rev) => (rev !== undefined && own.set(k, rev), { op_id: op.op_id, status, ...(!s.old && rev !== undefined && { rev }) });
         const same = row && (op.action === 'delete' ? row.deleted : !row.deleted && eq(row.data, op.data));
+        if (op.base_rev < 0) return { op_id: op.op_id, status: 'rejected', error: 'base_rev inválido' };
         if (s.seen.has(op.op_id)) return res('dup', same ? row.rev : undefined);
         if (s.forced[op.id]) return { op_id: op.op_id, status: s.forced[op.id], error: 'forçado' }; // só `ok` entra em seen
         if (op.action === 'upsert' && row?.deleted) return res('gone');
+        if (op.action === 'delete' && (!row || row.deleted)) return (s.seen.add(op.op_id), res('ok')); // desconhecido ou já excluído: nada a gravar, sem rev
         const base = own.has(k) && op.base_rev !== undefined ? own.get(k) : op.base_rev;
         if (base !== undefined && row && !row.deleted) {
           if (same) return (s.seen.add(op.op_id), res('ok', row.rev));
@@ -569,9 +571,9 @@ for (const [name, mine, theirs] of [['campos diferentes', { notes: 'do aparelho 
     assert.deepEqual(rej[0].data, txd(mine), 'a versão deste aparelho fica guardada para o usuário decidir');
     assert.match(rej[0].error, /outro aparelho/);
 
-    // "usar a minha": regrava a versão deste aparelho sobre a atual
-    await save('transaction', 't1', rej[0].data);
-    assert.deepEqual(await rejected(), [], 'regravar resolve o aviso');
+    // "usar a minha": regrava a versão deste aparelho sobre a atual (`resolve` = é a escolha do usuário no aviso)
+    await db.saveMany([{ kind: 'transaction', id: 't1', data: rej[0].data, resolve: true }]);
+    assert.deepEqual(await rejected(), [], 'a escolha resolve o aviso');
     assert.deepEqual(await sync(), { ok: true });
     assert.deepEqual(row('t1').data, txd(mine));
     assert.ok(srv.applied[0].base_rev > base, 'a regravação parte do rev atual, não do antigo');
@@ -613,7 +615,7 @@ test('#26 excluir aqui × editar lá: a exclusão não é aplicada, o item volta
   const rej = await rejected();
   assert.deepEqual(rej.map((r) => [r.id, r.action, r.conflict]), [['t1', 'delete', true]]);
   // "excluir": agora sobre a versão atual
-  await remove('transaction', 't1');
+  await db.saveMany([{ kind: 'transaction', id: 't1', remove: true, resolve: true }]);
   assert.deepEqual(await rejected(), []);
   assert.deepEqual(await sync(), { ok: true });
   assert.equal(row('t1').deleted, true);
@@ -808,4 +810,172 @@ test('#26 cópia sem rev e servidor restaurado de backup: a releitura inicial n�
   srv.seen.clear();
   assert.deepEqual(await sync(), { ok: true });
   assert.equal(srv.rows.has('account/a1'), true, 'a cópia local voltou para o servidor');
+});
+
+// ---------- review do PR #38 ----------
+
+const rec = (over = {}) => ({ kind: 'expense', description: 'Aluguel', amount_cents: 1000, account_id: 'a', category_id: null, frequency: 'monthly',
+  interval_n: 1, start_date: '2026-01-05', end_date: null, active: true, generated_until: '2027-01-10', ...over });
+const rule = () => srv.rows.get('recurrence/r1');
+// este aparelho tem a repetição `r1` em dia e fica sem rede
+async function seededRule() {
+  other('recurrence', 'r1', rec());
+  assert.deepEqual(await sync(), { ok: true });
+  srv.online = false;
+  return rule().rev;
+}
+const localRule = async () => {
+  const { id, ...data } = await db.get('recurrence', 'r1');
+  return data;
+};
+// o push chega, o pull seguinte falha
+const noPull = () => {
+  const f = globalThis.fetch;
+  globalThis.fetch = (url, init) => (init.method === 'POST' ? f(url, init) : Promise.reject(new TypeError('offline')));
+};
+
+test('#38 B1 repetição: o servidor só difere da base em generated_until → reenvia sozinho, com a base nova e o maior generated_until', async () => {
+  await seededRule();
+  await save('recurrence', 'r1', rec({ amount_cents: 1200 }));
+  other('recurrence', 'r1', rec({ generated_until: '2027-02-10' })); // o outro aparelho só estendeu
+  const theirs = rule().rev;
+  srv.online = true;
+  srv.posts = 0;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), [], 'ninguém mexeu na repetição: sem aviso');
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(rule().data, rec({ amount_cents: 1200, generated_until: '2027-02-10' }));
+  assert.deepEqual(srv.applied.map((o) => o.base_rev), [theirs], 'aplicada uma vez, sobre a versão do outro aparelho');
+  assert.equal(srv.posts, 2, 'um reenvio só');
+  assert.deepEqual(await localRule(), rec({ amount_cents: 1200, generated_until: '2027-02-10' }));
+  assert.deepEqual(await db.getMeta('merged'), { r1: rec() }, 'a base fica guardada para o app completar a ação depois do pull');
+  assert.deepEqual(await db.getMeta('basedocs'), {});
+  await db.dropMerged(['r1']);
+  assert.deepEqual(await db.getMeta('merged'), {});
+});
+
+test('#38 B1 repetição: o outro aparelho mudou outro campo → aviso normal, sem reenvio', async () => {
+  await seededRule();
+  await save('recurrence', 'r1', rec({ amount_cents: 1200 }));
+  other('recurrence', 'r1', rec({ description: 'de lá', generated_until: '2027-02-10' }));
+  srv.online = true;
+  srv.posts = 0;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual((await rejected()).map((r) => [r.id, r.conflict, r.partial, r.data.amount_cents]), [['r1', true, undefined, 1200]]);
+  assert.equal(srv.posts, 1);
+  assert.deepEqual(rule().data, rec({ description: 'de lá', generated_until: '2027-02-10' }));
+  assert.deepEqual(await localRule(), rule().data);
+  assert.equal(await db.getMeta('merged', null), null);
+});
+
+test('#38 B1 repetição: extensão offline deste aparelho e duas edições seguidas partem da mesma versão e seguem juntas', async () => {
+  const base = await seededRule();
+  await db.saveMany([{ kind: 'recurrence', id: 'r1', data: rec({ generated_until: '2027-01-20' }), auto: true, base }]); // estendeu sem rede
+  await save('recurrence', 'r1', rec({ amount_cents: 1200, generated_until: '2027-01-20' }));
+  await save('recurrence', 'r1', rec({ amount_cents: 1200, description: 'Novo', generated_until: '2027-01-20' }));
+  other('recurrence', 'r1', rec({ generated_until: '2027-02-10' }));
+  srv.online = true;
+  noPull(); // sem o pull, a cópia local é só o que o envio deixou
+  assert.equal((await sync()).ok, false);
+  assert.deepEqual(await rejected(), []);
+  assert.equal(await db.pending(), 0);
+  const final = rec({ amount_cents: 1200, description: 'Novo', generated_until: '2027-02-10' });
+  assert.deepEqual(rule().data, final);
+  assert.deepEqual(await localRule(), final, 'a extensão descartada não trocou a cópia local pela do servidor');
+  assert.deepEqual(srv.applied.map((o) => o.data.generated_until), ['2027-02-10', '2027-02-10'], 'nenhuma das duas faz o generated_until recuar');
+});
+
+test('#38 B1 repetição: a edição mudou o ritmo → vale o generated_until dela (é o da sequência nova)', async () => {
+  await seededRule();
+  await save('recurrence', 'r1', rec({ start_date: '2026-01-10', generated_until: '2027-01-12' }));
+  other('recurrence', 'r1', rec({ generated_until: '2027-02-10' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.deepEqual(rule().data, rec({ start_date: '2026-01-10', generated_until: '2027-01-12' }));
+});
+
+test('#38 B1 repetição: edição e depois a volta ao que o servidor tem → fica como está lá, a primeira não é reenviada por cima', async () => {
+  await seededRule();
+  await save('recurrence', 'r1', rec({ amount_cents: 1200 }));
+  await save('recurrence', 'r1', rec({ generated_until: '2027-02-10' }));
+  other('recurrence', 'r1', rec({ generated_until: '2027-02-10' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(srv.applied, []);
+  assert.deepEqual(rule().data, rec({ generated_until: '2027-02-10' }));
+  assert.deepEqual(await localRule(), rec({ generated_until: '2027-02-10' }));
+});
+
+test('#38 I3 salvar o item por outra tela não apaga o aviso de conflito; a edição nova entra normalmente', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B' }));
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  srv.online = true;
+  noPull();
+  assert.equal((await sync()).ok, false);
+  assert.equal((await db.listRev('transaction'))[0][1], row('t1').rev, 'no `stale` a cópia local fica com o rev da versão do servidor');
+  await save('transaction', 't1', txd({ amount_cents: 2000, notes: 'outra tela' }));
+  const [op] = await db.nextOps(1);
+  assert.deepEqual([op.create, op.base_rev], [false, row('t1').rev], 'não é criação, e parte da versão que ficou valendo');
+  assert.deepEqual((await rejected()).map((r) => [r.conflict, r.data.notes]), [[true, 'B']], 'o aviso (e a versão guardada) continua');
+  await sync();
+  assert.equal(row('t1').data.notes, 'outra tela');
+  assert.equal((await rejected()).length, 1, 'só sai por escolha do usuário');
+  await db.saveMany([{ kind: 'transaction', id: 't1', data: txd({ notes: 'auto' }), auto: true, resolve: true }]);
+  assert.equal((await rejected()).length, 1, 'gravação automática nunca tira aviso');
+  await db.dismissRejectedAt(0);
+  assert.deepEqual(await rejected(), []);
+});
+
+test('#38 o ack grava o rev na cópia local: sem o pull seguinte, a próxima edição não conflita com a própria escrita', async () => {
+  await seeded();
+  srv.online = true;
+  noPull();
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  assert.equal((await sync()).ok, false, 'o push chegou; o pull falhou');
+  assert.equal(row('t1').data.amount_cents, 1);
+  assert.equal((await db.listRev('transaction'))[0][1], row('t1').rev);
+  await save('transaction', 't1', txd({ amount_cents: 2 }));
+  await sync();
+  assert.deepEqual(await rejected(), []);
+  assert.equal(row('t1').data.amount_cents, 2);
+});
+
+test('#38 settle: o rev do ack vira a base das operações seguintes do documento; sem rev (servidor anterior) a base é apagada', async () => {
+  await db.applyChanges([{ kind: 'transaction', id: 't1', rev: 3, deleted: false, data: txd() }], 3);
+  for (const n of [1, 2, 3]) await db.save('transaction', 't1', txd({ amount_cents: n }));
+  const [a, b] = await db.nextOps(10);
+  assert.deepEqual((await db.nextOps(10)).map((o) => o.base_rev), [3, 3, 3]);
+  await db.settle({ ack: [a.seq], acked: [{ kind: 'transaction', id: 't1', seq: a.seq, rev: 9 }] });
+  assert.deepEqual((await db.nextOps(10)).map((o) => o.base_rev), [9, 9]);
+  assert.equal((await db.listRev('transaction'))[0][1], 9);
+  await db.settle({ ack: [b.seq], acked: [{ kind: 'transaction', id: 't1', seq: b.seq, rev: undefined }] });
+  assert.deepEqual((await db.nextOps(10)).map((o) => 'base_rev' in o), [false], 'rev desconhecido: vai sem base_rev');
+  assert.equal((await db.listRev('transaction'))[0][1], undefined);
+  assert.deepEqual(Object.keys(await db.getMeta('bases')), [], 'a base de quem saiu da fila não fica para trás');
+});
+
+test('#38 replaceAll grava o rev de cada documento; resetLocal limpa as bases', async () => {
+  await db.replaceAll([{ kind: 'transaction', id: 't1', rev: 5, deleted: false, data: txd() }, { kind: 'recurrence', id: 'r1', rev: 6, deleted: false, data: rec() }], 6);
+  assert.equal((await db.listRev('transaction'))[0][1], 5);
+  await db.save('transaction', 't1', txd({ notes: 'x' }));
+  await db.save('recurrence', 'r1', rec({ amount_cents: 1 }));
+  assert.deepEqual((await db.nextOps(10)).map((o) => [o.base_rev, !!o.base]), [[5, false], [6, true]]);
+  await db.setMeta('merged', { r1: rec() });
+  await db.resetLocal();
+  for (const k of ['bases', 'basedocs', 'merged']) assert.equal(await db.getMeta(k), null, k);
+});
+
+test('#38 servidor falso como o real: excluir o que não existe ou já foi excluído não grava nada; base_rev negativo é recusado', async () => {
+  await db.applyChanges([{ kind: 'transaction', id: 'fantasma', rev: 1, deleted: false, data: txd() }], 0);
+  await remove('transaction', 'fantasma');
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(srv.rows.has('transaction/fantasma'), false);
+  assert.equal(srv.rev, 0);
+  await db.saveMany([{ kind: 'transaction', id: 't9', data: txd(), base: -1 }]);
+  await sync();
+  assert.deepEqual((await rejected()).map((r) => [r.id, r.error]), [['t9', 'base_rev inválido']]);
 });

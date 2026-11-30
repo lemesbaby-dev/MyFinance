@@ -279,3 +279,30 @@ func TestBaseRevExtensaoSobreCopiaAntigaNaoSobrescreveARegra(t *testing.T) {
 		t.Errorf("stale deveria trazer a regra atual: %v", res[2])
 	}
 }
+
+// Mutação que sobrevivia no review do PR #38: a exclusão aplicada devolve o rev que deixou no documento (o do tombstone);
+// a exclusão sem efeito (já excluído, ou desconhecido) não grava nada e não devolve rev.
+func TestBaseRevExclusaoAplicadaDevolveORev(t *testing.T) {
+	e := newEnv(t)
+	base, cursor := seedTx(e)
+	res := e.pushRes("", cursor, based(op("transaction", "tx1", "delete", nil), base))
+	wantStatus(t, statuses(res), "ok")
+	ch, after, _ := e.pull("", cursor)
+	var tomb int64
+	for _, c := range ch {
+		if c.ID == "tx1" && c.Deleted {
+			tomb = c.Rev
+		}
+	}
+	if tomb == 0 || revOf(res[0]) != tomb {
+		t.Errorf("exclusão aplicada: rev %d na resposta, tombstone com rev %d", revOf(res[0]), tomb)
+	}
+	again := e.pushRes("", cursor, based(op("transaction", "tx1", "delete", nil), base), based(op("transaction", "nunca", "delete", nil), 0))
+	wantStatus(t, statuses(again), "ok", "ok")
+	if revOf(again[0]) != 0 || revOf(again[1]) != 0 {
+		t.Errorf("exclusão sem efeito não deveria devolver rev: %v", again)
+	}
+	if _, now, _ := e.pull("", cursor); now != after {
+		t.Errorf("exclusão sem efeito gravou algo: cursor %d → %d", after, now)
+	}
+}
