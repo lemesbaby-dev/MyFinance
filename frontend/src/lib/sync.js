@@ -85,7 +85,7 @@ async function push(g) {
     if (!ops.length) return;
     const results = await send(ops, g, cursor);
     const byId = new Map(results.map((r) => [r.op_id, r]));
-    const done = [], drop = [], rejected = [], acked = [], stale = [];
+    const done = [], drop = [], rejected = [], acked = [], stale = [], lost = [];
     let keep = []; // edições de repetição em conflito falso: ficam na fila e vão de novo, uma vez (ver db.settle)
     const kept = (k) => keep.some((x) => x.kind + '/' + x.id === k);
     let reset = false;
@@ -120,7 +120,11 @@ async function push(g) {
           ? { ...ref, action: 'delete', label: r.data?.name ?? r.data?.description ?? '', conflict: true, error: 'mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído' }
           : { ...ref, action: 'upsert', label: labelOf(op), conflict: true, data: op.data, ...(op.base?.multi && { partial: true }), error: 'mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá' });
       } else if (r.status !== 'ok' && r.status !== 'dup') reset = true;
-      if (r.status === 'conflict') drop.push([op.kind, op.id]); // outro aparelho já gerou este item
+      if (r.status === 'conflict') {
+        drop.push([op.kind, op.id]); // outro aparelho já gerou este item
+        // Issue #41: se o usuário agiu nesta ocorrência gerada aqui, a ação vai para a que ficou (db.settle, app.sweepLost).
+        if (op.auto && op.kind === 'transaction' && op.data?.recurrence_id) lost.push({ id: op.id, data: op.data });
+      }
       // gone = excluído em outro aparelho (o pull traz o tombstone): também fica visível para o usuário
       if (r.status === 'gone') rejected.push({ kind: op.kind, id: op.id, action: op.action, label: labelOf(op), error: 'foi excluído em outro aparelho' });
       if (r.status === 'rejected') rejected.push({ kind: op.kind, id: op.id, action: op.action, label: labelOf(op), error: r.error });
@@ -131,7 +135,7 @@ async function push(g) {
     // dela (extensão automática descartada, aviso de uma edição anterior) deixa de valer.
     const mine = (x) => !kept(x.kind + '/' + x.id);
     // o pull pulou itens que estavam na fila: refaz a leitura completa (idempotente, dados pequenos)
-    await db.settle({ ack: done, rejected: rejected.filter((x) => !x.conflict || mine(x)), drop, resetCursor: reset, acked, stale: stale.filter(mine), keep }, g);
+    await db.settle({ ack: done, rejected: rejected.filter((x) => !x.conflict || mine(x)), drop, resetCursor: reset, acked, stale: stale.filter(mine), keep, lost }, g);
   }
 }
 

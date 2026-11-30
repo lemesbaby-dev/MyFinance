@@ -62,7 +62,7 @@ Resposta `{ results: [{op_id, status, error?, rev?, data?}] }`, com `status`:
 | `dup` | `op_id` já aplicado (reenvio após queda de rede); traz `rev` só se o documento ainda é o que a operação gravou | tira da fila; com `rev`, idem `ok` |
 | `stale` | o documento mudou depois do `base_rev` da operação: **nada é gravado**; `rev` e `data` trazem a versão atual. Só para operação que mandou `base_rev` | tira da fila, passa a mostrar a versão do servidor e guarda a do aparelho num aviso em *Mais › Mudou em outro aparelho* para o usuário escolher. Exceção: repetição que só foi estendida lá é reenviada sozinha (ver "Conflito falso de repetição") |
 | `gone` | item já excluído (exclusão vence edição) | tira da fila; o pull traz o tombstone; **aparece na lista de recusados** ("foi excluído em outro aparelho") |
-| `conflict` | INSERT de ocorrência de recorrência duplicada (outro aparelho já gerou o mesmo dia), ou gerada por cópia antiga além do encerramento da regra (ver "Regra de recorrência escrita por cópia antiga") | descarta a cópia local |
+| `conflict` | INSERT de ocorrência de recorrência duplicada (outro aparelho já gerou o mesmo dia), ou gerada por cópia antiga além do encerramento da regra (ver "Regra de recorrência escrita por cópia antiga") | descarta a cópia local. Se o usuário tinha agido nessa ocorrência ("só esta"), a ação vai para a que ficou (ver "Ação do usuário numa ocorrência duplicada") |
 | `rejected` | inválida (`error`) — formato, referências, cota, limite diário, ou UPDATE que colidiria com outra ocorrência da recorrência | registra para a interface mostrar: contador na barra de status e na aba Mais; o item fica marcado "não enviado" e **fora dos saldos** até ser descartado ou corrigido (salvar de novo) |
 
 Só `ok` entra em `sync_ops` (reenviar uma recusada devolve o mesmo status). `delete` de id desconhecido é no-op `ok`.
@@ -188,6 +188,43 @@ mexido nela. O app resolve sozinho, sem aviso:
   canônica do documento igual nos dois lados) ou guardar histórico (migração de schema). No app não muda o protocolo: com o
   servidor anterior não existe `stale`, e o app anterior nunca o recebe (`staleRule` continua cobrindo quem não manda
   `base_rev`). `meta.basedocs` e `meta.merged` são ignorados pelo app anterior.
+
+**Ação do usuário numa ocorrência duplicada (issue #41)**
+
+Sem rede, o aparelho A gera uma ocorrência (id X) e o usuário age nela com "só esta": edita, efetiva ou exclui. O
+aparelho B gera a mesma data (id Y) e envia antes. Na volta de A, a criação de X volta `conflict` (índice único), e as
+operações do usuário sobre X iam junto: a edição também volta `conflict` (X não existe no servidor) e a exclusão é no-op
+`ok`. Ficava Y, pendente, com o valor antigo, sem aviso. Agora:
+
+- **No envio** (`db.settle`, `lost`): quando a criação **automática** (`auto`) de uma ocorrência volta `conflict` e a fila
+  tem operação do **usuário** sobre ela (no mesmo lote ou nos seguintes), o app guarda em `meta.lost`
+  (`id X → { base, data }`) a ocorrência como foi gerada (`base`) e como o usuário a deixou (`data`: o documento da última
+  operação dele, ou `null` se excluiu). Sem operação do usuário nada é guardado: é só a duplicata de sempre, descartada em
+  silêncio. Resposta perdida não muda nada: `conflict` não entra em `sync_ops`, então o reenvio volta `conflict` de novo.
+- **Depois da sincronização completa** (`sweepLost`, com a fila vazia, antes de `sweepMerged`): o app procura a
+  ocorrência que ficou, pela mesma `recurrence_id` e mesma data de `base`.
+  - Se ela está **como foi gerada** (igual a `base`, campo a campo), recebe o resultado do usuário, como uma gravação
+    normal dele: upsert com `data`, ou exclusão, com `base_rev`. Se ela mudar no outro aparelho antes de essa gravação
+    chegar, o servidor responde `stale` e vira o aviso de sempre.
+  - Se ela **mudou** lá (foi efetivada, editada, ou nasceu de uma regra com outro valor), **nada é gravado**: a versão
+    do usuário vira aviso em *Mais › Mudou em outro aparelho*, com as duas saídas ("Usar a minha"/"Excluir" ou "Deixar
+    como está").
+  - Nada a fazer se ela já está como o usuário deixou (os dois efetivaram no mesmo dia), se não existe mais, ou se X
+    acabou entrando sozinha (o usuário a moveu para uma data livre ou para outra repetição).
+- **Uma vez só**: a marca sai no fim do acerto (na mesma transação que registra os avisos), aplicando ou não. Nunca cria
+  lançamento: só grava no id que já existe, então não há segunda ocorrência na mesma data.
+- `meta.lost` é local (não vai no push nem em documento; o app anterior ignora) e some em "começar do zero" e no wipe.
+  Numa ressincronização completa (409) ela **fica**: não descreve a fila, e a comparação com `base` continua valendo
+  sobre a cópia trocada. A ocorrência em que o usuário agiu também não sai da fila no 409 (ver `replaceAll`).
+- Sem mudança no servidor nem no protocolo. Não vale para lançamento avulso, parcela e transferência (nunca voltam
+  `conflict`), nem para fila gravada pela versão anterior do app (sem a marca `auto`).
+
+⚠️ **Limitações**: (1) o acerto só roda no aparelho que agiu, depois de uma sincronização completa; até lá a ocorrência
+que ficou aparece como nasceu. (2) Ocorrência **movida de data** sem rede entra sozinha na data nova e a do outro
+aparelho fica na data antiga: são duas, visíveis, e a pessoa exclui a que sobra. (3) Com edição da repetição inteira e
+ação "só esta" na mesma ocorrência, o acerto da repetição (`sweepMerged`) espera a sincronização seguinte. (4) Ocorrência
+pendente gerada além do encerramento feito em outro aparelho continua descartada com a edição (não há ocorrência que
+tenha ficado; ver limitação (2) de "Regra de recorrência escrita por cópia antiga").
 
 **Compatibilidade**
 

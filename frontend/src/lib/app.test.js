@@ -2253,3 +2253,159 @@ test('#39 a marca não sai do aparelho: nada dela no que o servidor recebe nem n
   assert.equal(JSON.stringify(plain(app.recurrences)).includes('"ext"'), false);
   await metaEmpty('depois do envio');
 });
+
+// ---------- issue #41: ação "só esta" numa ocorrência gerada sem rede, quando outro aparelho gerou a mesma data ----------
+// A abre o app sem rede em 06/12 (estende: ids X) e age numa ocorrência nova; B abre o app (gera as mesmas datas, ids Y) e
+// envia; A volta. As criações de A voltam `conflict`; a ação do usuário tem de valer na ocorrência que ficou (a de B).
+const R41 = { mensal: [{ start_date: '2026-08-05' }, '2027-12-05'], diária: [{ frequency: 'daily', start_date: '2026-11-20' }, '2027-12-01'] };
+const EDIT41 = { amount_cents: 123400, description: 'Aluguel (reajuste)', notes: 'combinado' };
+const PAID41 = { status: 'paid', paid_at: '2026-12-06' };
+// ação → [o que A faz na ocorrência, o que muda nela (null = some)]
+const ACTS41 = {
+  'editar valor, descrição e nota': [(x) => A.editRecurring(x, 'one', EDIT41), EDIT41],
+  'efetivar': [(x) => A.setPaid(x, true), PAID41],
+  'excluir "só esta"': [(x) => A.deleteRecurring(x, 'one'), null],
+  'editar e efetivar': [async (x) => { await A.saveTx(x.id, EDIT41); await A.setPaid(app.transactions.find((y) => y.id === x.id), true); }, { ...EDIT41, ...PAID41 }],
+};
+// Devolve { box, id, x }: A sem rede, em 06/12, com a ocorrência nova `x` (data `date`) que só ele tem.
+async function offline41(t, over, date) {
+  clock(t);
+  srv = fakeServer(true);
+  const box = {};
+  await useDevice(box, 'A');
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  await A.createRecurrence({ ...RULE, amount_cents: 100000, ...over });
+  const id = app.recurrences[0].id;
+  await settle();
+  await useDevice(box, 'B');
+  at(t, 2026, 12, 6);
+  await useDevice(box, 'A', false);
+  const x = tx(id, date);
+  assert.ok(x && !srv.rows.has('transaction/' + x.id), 'A gerou a ocorrência sem rede');
+  return { box, id, x };
+}
+// B abre o app (gera as mesmas datas e envia; `touch` mexe na de `x`) e A volta. Devolve a ocorrência de B nessa data.
+async function back41({ box, x }, touch) {
+  await useDevice(box, 'B');
+  const y = srv.live('transaction').find((o) => o.recurrence_id === x.recurrence_id && o.date === x.date);
+  assert.ok(y && y.id !== x.id, 'B gerou a mesma data, com outro id');
+  if (touch) { await touch(app.transactions.find((o) => o.id === y.id)); await settle(); }
+  await useDevice(box, 'A');
+  return y;
+}
+// Os dois aparelhos em dia, iguais ao servidor, uma ocorrência por data, sem marca sobrando; `avisos`: quantos A mostra.
+async function settled41({ box, id }, avisos = 0) {
+  for (const who of ['B', 'A']) {
+    await useDevice(box, who);
+    assert.equal(await db.pending(), 0, `${who}: fila vazia`);
+    assert.equal(app.rejected.length, who === 'A' ? avisos : 0, `${who}: avisos`);
+    assert.deepEqual(plain(app.transactions), srv.live('transaction'), `${who}: lançamentos iguais ao servidor`);
+    assert.deepEqual(await db.getMeta('lost', {}), {}, `${who}: meta.lost vazio`);
+  }
+  const dates = srv.live('transaction').filter((o) => o.recurrence_id === id).map((o) => o.date);
+  assert.equal(new Set(dates).size, dates.length, 'nunca duas ocorrências na mesma data');
+  for (const k of ['"lost"', '"auto"', '"base"']) assert.equal(JSON.stringify(srv.ops).includes(k), false, `${k} não vai no push`);
+}
+const srvTx = (id) => srv.live('transaction').find((o) => o.id === id);
+
+for (const [ritmo, [over, date]] of Object.entries(R41)) for (const [acao, [act, want]] of Object.entries(ACTS41)) {
+  test(`#41 (${ritmo}) ${acao} numa ocorrência gerada sem rede que o outro aparelho também gerou: vale na que ficou`, async (t) => {
+    const s = await offline41(t, over, date);
+    await act(s.x);
+    const y = await back41(s);
+    await settled41(s);
+    assert.equal(srvTx(s.x.id), undefined, 'a cópia de A não entrou');
+    assert.deepEqual(srvTx(y.id), want ? { ...y, ...want } : undefined, 'a ação do usuário vale na ocorrência de B');
+    if (!want) assert.equal(srv.live('transaction').some((o) => o.recurrence_id === s.id && o.date === date), false, 'a data excluída não volta');
+    // as outras ocorrências que B gerou (sem ação do usuário em A) não recebem nenhuma operação além da criação
+    const novas = new Set(srv.live('transaction').filter((o) => o.date > H).map((o) => o.id));
+    assert.deepEqual([...new Set(srv.ops.filter((o) => novas.has(o.id) && !(o.base_rev === 0)).map((o) => o.id))], want ? [y.id] : []);
+  });
+}
+
+test('#41 sem ação do usuário a ocorrência duplicada é só descartada; avulso, parcela e transferência feitos sem rede chegam como estavam', async (t) => {
+  const s = await offline41(t, ...R41.diária);
+  await A.saveAccount('acc2', { name: 'Poupança', type: 'savings', initial_balance_cents: 0 });
+  await A.saveTx(null, { kind: 'expense', description: 'Mercado', amount_cents: 5000, date: '2026-12-06', account_id: 'acc' });
+  await A.saveTx(app.transactions.find((o) => o.description === 'Mercado').id, { amount_cents: 5500 });
+  await A.createInstallments({ kind: 'expense', description: 'TV', amount_cents: 90000, date: '2026-12-06', account_id: 'acc' }, 3);
+  await A.saveTx(null, { kind: 'transfer', description: 'Guardar', amount_cents: 1000, date: '2026-12-06', account_id: 'acc', transfer_account_id: 'acc2' });
+  const meus = plain(app.transactions.filter((o) => !o.recurrence_id));
+  assert.equal(meus.length, 5);
+  const y = await back41(s);
+  const rev = srv.rows.get('transaction/' + y.id).rev;
+  assert.deepEqual(await db.getMeta('lost', {}), {}, 'nada a reaplicar');
+  await settled41(s);
+  assert.equal(srv.rows.get('transaction/' + y.id).rev, rev, 'a ocorrência de B não foi regravada');
+  assert.deepEqual(plain(srv.live('transaction').filter((o) => !o.recurrence_id)), meus);
+});
+
+test('#41 a ocorrência que ficou foi efetivada no outro aparelho: a edição daqui vira aviso, nada é sobrescrito; "Usar a minha" aplica', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.editRecurring(s.x, 'one', EDIT41);
+  const y = await back41(s, (o) => A.setPaid(o, true));
+  const la = srvTx(y.id);
+  assert.equal(la.status, 'paid');
+  const { id, ...minha } = { ...y, ...EDIT41 };
+  assert.deepEqual(plain(app.rejected), [{ kind: 'transaction', id, action: 'upsert', label: EDIT41.description, conflict: true, data: minha, error: 'mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá' }]);
+  assert.deepEqual([app.status.rejected, app.status.conflicts], [1, 1], 'aparece na barra de status');
+  await settled41(s, 1);
+  assert.deepEqual(srvTx(id), la, 'continua como B deixou até o usuário escolher');
+  await A.keepMine(0);
+  await settled41(s);
+  assert.deepEqual(srvTx(id), { ...y, ...EDIT41 });
+});
+
+test('#41 excluir "só esta" e a que ficou foi editada no outro aparelho: aviso, não exclui; "Deixar como está" mantém', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.deleteRecurring(s.x, 'one');
+  const y = await back41(s, (o) => A.saveTx(o.id, { amount_cents: 99900 }));
+  assert.deepEqual(app.rejected.map((r) => [r.id, r.action, r.conflict]), [[y.id, 'delete', true]]);
+  await A.dismissRejected(0);
+  await settled41(s);
+  assert.equal(srvTx(y.id).amount_cents, 99900);
+});
+
+test('#41 fila em vários lotes, resposta perdida (reenvio) e cópia velha demais (409): a ação ainda vale, uma vez só', async (t) => {
+  const s = await offline41(t, ...R41.diária);
+  const x2 = tx(s.id, '2027-12-03');
+  await A.createRecurrence({ ...RULE, description: 'Café', frequency: 'daily', start_date: '2026-11-01' }); // > 200 operações entre a criação e a ação
+  await A.deleteRecurring(s.x, 'one');
+  await A.setPaid(x2, true);
+  assert.ok((await db.pending()) > 400);
+  await useDevice(s.box, 'B');
+  srv.gcRev = srv.rev; // A ficou para trás do GC de tombstones: o 1º envio volta 409 e a cópia é trocada
+  const handle = srv.handle;
+  let lose = 2; // e a resposta de dois envios se perde depois de o servidor aplicar
+  srv.handle = (url, init) => { const body = handle(url, init); return init.method === 'POST' && !body.http && lose-- > 0 ? { http: 500, error: 'caiu' } : body; };
+  const y = await back41(s);
+  const y2 = srv.live('transaction').find((o) => o.recurrence_id === s.id && o.date === x2.date);
+  await settled41(s);
+  assert.ok(lose < 1, 'as respostas se perderam de fato');
+  assert.equal(srv.live('transaction').some((o) => o.recurrence_id === s.id && o.date === s.x.date), false, 'excluída');
+  assert.deepEqual(y2, { ...y, id: y2.id, date: x2.date, ...PAID41 }, 'efetivada na ocorrência de B');
+  assert.equal(srv.ops.filter((o) => o.id === y.id && o.action === 'delete').length, 1, 'uma exclusão só');
+});
+
+test('#41 os dois aparelhos efetivaram a mesma ocorrência no mesmo dia: já está como o usuário deixou, sem aviso', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.setPaid(s.x, true);
+  const y = await back41(s, (o) => A.setPaid(o, true));
+  await settled41(s);
+  assert.deepEqual(srvTx(y.id), { ...y, ...PAID41 });
+});
+
+test('#41 ocorrência movida de data sem rede entra sozinha (a data nova está livre): nada é reaplicado nem recusado', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.editRecurring(s.x, 'one', { date: '2027-12-10' });
+  const y = await back41(s);
+  await settled41(s);
+  assert.equal(srvTx(s.x.id).date, '2027-12-10');
+  assert.deepEqual(srvTx(y.id), y, 'a de B fica como estava (limitação: as duas ficam, visíveis)');
+});
+
+test('#41 a marca é local: "começar do zero" limpa', async () => {
+  await db.setMeta('lost', { x: { base: {}, data: null } });
+  await db.resetLocal();
+  assert.equal(await db.getMeta('lost'), null);
+});

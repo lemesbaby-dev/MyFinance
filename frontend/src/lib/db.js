@@ -178,12 +178,25 @@ export const unsent = async () => (await pending()) + (await getMeta('rejected',
 // documento passam a partir do rev do servidor, com o maior `generated_until` (o que o outro aparelho gerou não é gerado
 // de novo). Se a edição mudou o ritmo, vale o `generated_until` dela: é o da sequência nova. A cópia local segue sendo a do
 // usuário. `meta.merged` (id → documento-base) fica para o app completar a ação depois do pull (app.sweepMerged).
-export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = false, acked = [], stale = [], keep = [] }, g) {
+// `lost` (issue #41): [{id,data}] das ocorrências que este aparelho gerou sozinho e voltaram `conflict` (outro aparelho
+// gerou a mesma data, com outro id; a cópia daqui é descartada). Se há na fila (neste lote ou nos próximos) operação do
+// USUÁRIO sobre uma delas, o resultado final dele fica em `meta.lost` (id → { base: a ocorrência como foi gerada,
+// data: como ele a deixou, ou null se excluiu }) para o app aplicar na que ficou depois do pull (app.sweepLost). Sem
+// operação do usuário nada é guardado: é só uma duplicata. Marca local, como `merged`: não vai no push nem em documento.
+export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = false, acked = [], stale = [], keep = [], lost = [] }, g) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     checkGen(g);
     const bases = await getBases(s.meta);
     const docs = await getDocs(s.meta);
-    const ops = acked.length || keep.length ? await wrap(s.outbox.getAll()) : [];
+    const ops = acked.length || keep.length || lost.length ? await wrap(s.outbox.getAll()) : [];
+    if (lost.length) {
+      const all = (await wrap(s.meta.get('lost')))?.value ?? {};
+      for (const l of lost) {
+        const last = ops.filter((o) => !o.auto && o.kind === 'transaction' && o.id === l.id).at(-1);
+        if (last) all[l.id] = { base: l.data, data: last.action === 'delete' ? null : last.data };
+      }
+      if (Object.keys(all).length) s.meta.put({ key: 'lost', value: all });
+    }
     const merged = (await wrap(s.meta.get('merged')))?.value ?? {};
     if (acked.length) {
       for (const a of acked) {
@@ -266,6 +279,18 @@ export const dropMerged = (ids) =>
     const merged = (await wrap(s.meta.get('merged')))?.value ?? {};
     ids.forEach((id) => delete merged[id]);
     s.meta.put({ key: 'merged', value: merged });
+  });
+
+// Fecha o acerto da issue #41 (app.sweepLost) numa transação só: as ocorrências saem de `meta.lost` e os avisos de
+// conflito entram (um por documento, como em settle). Uma queda no meio não repete aviso nem perde a ação.
+export const dropLost = (ids, notices = []) =>
+  tx(['meta'], 'readwrite', async (s) => {
+    const lost = (await wrap(s.meta.get('lost')))?.value ?? {};
+    ids.forEach((id) => delete lost[id]);
+    s.meta.put({ key: 'lost', value: lost });
+    if (!notices.length) return;
+    const list = (await wrap(s.meta.get('rejected')))?.value ?? [];
+    s.meta.put({ key: 'rejected', value: [...list.filter((r) => !r.conflict || !notices.some((n) => n.kind === r.kind && n.id === r.id)), ...notices] });
   });
 
 export async function getMeta(key, dflt = null) {
@@ -396,6 +421,7 @@ export const resetLocal = () => (
     s.meta.delete('bases');
     s.meta.delete('basedocs');
     s.meta.delete('merged');
+    s.meta.delete('lost');
   })
 );
 
