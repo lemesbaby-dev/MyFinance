@@ -85,8 +85,9 @@ Duas camadas impedem que isso desfaça o encerramento e duplique lançamentos:
   `end_date` não é tirado nem adiado, `active` não volta a `true` e `generated_until` não recua (vale o mais restritivo, sem recusar,
   para nada virar "recusado" no aparelho antigo). Se o início novo ficar depois do fim gravado, o documento gravado é mantido.
   Nessa mesma situação, INSERT de lançamento **pendente** volta `conflict` (o app descarta a cópia local) quando a regra gravada
-  tem `end_date` e a data é **depois** dela (no próprio dia do fim entra), ou quando não tem `end_date` e está desativada
-  ("excluir todas": nenhuma pendente é legítima). A conta não usa o `generated_until`: o aparelho que encerrou quase sempre
+  está desativada ("excluir todas": nenhuma pendente é legítima, com ou sem data final, porque "excluir todas" mantém o `end_date`
+  que a regra já tinha), ou quando a data é **depois** do `end_date` (no próprio dia do fim entra). A conta não usa o
+  `generated_until`: o aparelho que encerrou quase sempre
   estendeu antes, e a ordem regra/ocorrências dentro do lote não muda o resultado. Efetivado e lançamento que já existe
   (UPDATE) nunca são barrados.
   A decisão vale por lote e é tomada no 1º contato com a regra: as escritas do próprio lote não contam como "outro aparelho".
@@ -102,8 +103,9 @@ e é descartada). Hoje nenhum fluxo do app afrouxa uma regra (editar valor/descr
 mesclados), mas "tirar/adiar a data final" (issue #33) cai nisso. Só o `base_rev` por operação (issue #26) resolve.
 (2) Lançamento pendente que a cópia antiga gerou além do encerramento **e** o usuário editou offline sem efetivar é descartado junto.
 (3) Servidor restaurado de backup: o app reenvia tudo com cursor 0, então a regra fica com o encerramento mais restritivo entre o
-backup e o aparelho, e não é recriado um pendente que o usuário moveu para depois do fim da regra nem um pendente de regra
-desativada sem data final (por exemplo, uma efetivada de repetição excluída que o usuário "desefetivou" depois do backup).
+backup e o aparelho, e não é recriado um pendente que o usuário moveu para depois do fim da regra nem **nenhum** pendente de
+regra desativada, com ou sem data final, mesmo com data até o `end_date`: uma atrasada de regra encerrada ("encerrar" deixa as
+atrasadas pendentes) ou uma efetivada de repetição excluída que o usuário "desefetivou", que o backup não tinha, não voltam.
 (4) App novo contra servidor antigo (rollback): só a camada do app vale; a extensão feita offline segue sem proteção, como antes.
 (5) Efetivado nunca é barrado. Se o usuário efetiva offline uma ocorrência que a cópia antiga gerou além do encerramento e a
 regra tinha sido dividida ("editar esta e as próximas" em outro aparelho), a regra nova já tem a pendente dela na mesma data:
@@ -114,7 +116,13 @@ com o cursor **novo**, então a proteção do servidor não atua. O app tira da 
 recorrências (e a refaz depois, sobre a regra do servidor), mas **não** tira o que o usuário gravou: uma edição offline da regra
 (documento inteiro, feito sobre a cópia antiga) regrava a regra sem o encerramento do outro aparelho, e uma pendente gerada pela
 extensão que o usuário editou sem efetivar entra mesmo além do fim. O mesmo vale para fila gravada por versão anterior do app
-(sem a marca `auto`) e para o app antigo em cache, que estende ao abrir. Só a issue #26 resolve.
+(sem a marca `auto`) e para o app antigo em cache, que estende ao abrir. Efeito colateral de tirar a extensão da fila: a regra
+do servidor tem `generated_until` menor e a extensão refeita gera de novo as datas, então uma ocorrência gerada pela extensão
+que o usuário **excluiu** offline volta, e uma que ele **mudou de data** offline fica duplicada (a movida e uma nova na data
+original); nada se perde, sobra excluir à mão. Há ainda uma corrida: `extendRecurrences` lê as regras e grava depois; se uma
+troca ou atualização da cópia local (`replaceAll`/`applyChanges`) commita entre os dois, a regra da cópia antiga é gravada por
+cima da nova e sobe com o cursor novo (janela de milissegundos: a extensão offline rodando enquanto a rede volta).
+Só a issue #26 resolve os dois.
 
 **Isolamento e limites**: toda leitura/escrita filtra por `user_id`; ids e `op_id` valem por usuário.
 Cota: 50 mil documentos e 20 MB por usuário, 16 KB por documento; os contadores (`rows_n`, `bytes_n`, `total_n`) ficam em `users`

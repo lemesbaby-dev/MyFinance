@@ -103,9 +103,9 @@ func TestSyncCopiaAntigaNaoReabreRegraEncerrada(t *testing.T) {
 			e.wantRule("app sem cursor", end, active, "2027-05-10")
 
 			// ocorrência até a data final continua entrando (servidor restaurado, reenvio da cópia local), inclusive no
-			// próprio dia do fim; regra desativada sem data final ("excluir todas") não tem pendente a receber
+			// próprio dia do fim; regra desativada ("excluir todas"), com ou sem data final, não tem pendente a receber
 			in := "ok"
-			if end == nil {
+			if !active {
 				in = "conflict"
 			}
 			wantStatus(t, e.pushAt(b, occ("tx-b6", "2026-05-10", nil), occ("tx-b7", "2026-06-30", nil), occ("tx-b8", "2026-07-01", nil)), in, in, "conflict")
@@ -232,6 +232,38 @@ func TestSyncCopiaAntigaEditaLancamentoQueJaExiste(t *testing.T) {
 			wantStatus(t, e.pushAt(b, occ("tx-jul", "2026-07-10", m{"amount_cents": 4321})), "ok")
 			if d, _ := e.doc("tx-jul"); d == nil || d["amount_cents"] != float64(4321) {
 				t.Errorf("edição de lançamento existente foi barrada: %v", d)
+			}
+		})
+	}
+}
+
+// B2 do re-review do PR #36: "excluir todas" numa regra que TEM data final grava só `active:false` e mantém o
+// `end_date`. Regra desativada não gera nada, com ou sem data final: as pendentes da cópia antiga não entram.
+func TestSyncCopiaAntigaNaoGeraEmRegraExcluidaComDataFinal(t *testing.T) {
+	for name, extended := range map[string]bool{"A exclui todas": false, "A estende antes de excluir todas": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			end := "2028-12-10"
+			wantStatus(t, e.push("", upsert("account", "acc1", account("A")), upsert("recurrence", "rec1", rec(m{"end_date": end})),
+				occ("tx-jan", "2026-01-10", m{"status": "paid", "paid_at": "2026-01-10"})), "ok", "ok", "ok")
+			_, b := e.doc("rec1")
+			a, gen := b, "2027-01-10"
+			if extended {
+				gen = "2027-02-10"
+				wantStatus(t, e.pushAt(a, occ("tx-a-fev", "2027-02-10", nil), upsert("recurrence", "rec1", rec(m{"end_date": end, "generated_until": gen}))), "ok", "ok")
+				_, a = e.doc("rec1")
+				wantStatus(t, e.pushAt(a, op("transaction", "tx-a-fev", "delete", nil)), "ok")
+			}
+			wantStatus(t, e.pushAt(a, upsert("recurrence", "rec1", rec(m{"end_date": end, "generated_until": gen, "active": false}))), "ok")
+
+			// B, com o cursor antigo, estende: as duas datas são anteriores ao `end_date`
+			wantStatus(t, e.pushAt(b, occ("tx-b-fev", "2027-02-10", nil), occ("tx-b-mar", "2027-03-10", nil),
+				upsert("recurrence", "rec1", rec(m{"end_date": end, "generated_until": "2027-03-10"}))), "conflict", "conflict", "ok")
+			e.wantRule("regra excluída com data final", end, false, "2027-03-10")
+			for _, id := range []string{"tx-b-fev", "tx-b-mar"} {
+				if d, _ := e.doc(id); d != nil {
+					t.Errorf("%s entrou numa repetição excluída: %v", id, d)
+				}
 			}
 		})
 	}

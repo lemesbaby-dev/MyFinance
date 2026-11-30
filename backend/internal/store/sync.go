@@ -201,8 +201,8 @@ func staleRule(old string, norm json.RawMessage) json.RawMessage {
 	return out
 }
 
-// pastEnd: lançamento novo e pendente que uma cópia antiga gerou além do encerramento da regra: depois de `end_date`
-// ou, sem data final, em regra desativada ("excluir todas" apaga todas as pendentes e não gera mais nada). Aceitá-lo
+// pastEnd: lançamento novo e pendente que uma cópia antiga gerou além do encerramento da regra: em regra desativada
+// ("excluir todas" apaga todas as pendentes e não gera mais nada, com ou sem data final) ou depois de `end_date`. Aceitá-lo
 // duplicaria as datas que a regra nova (ou nenhuma) cobre. Não olha o `generated_until`: o aparelho que encerrou quase
 // sempre estendeu antes, e a regra da própria cópia antiga pode chegar antes das ocorrências no lote e subi-lo.
 // Efetivado nunca cai aqui: o usuário mexeu nele.
@@ -218,10 +218,7 @@ func pastEnd(tx *sql.Tx, uid string, norm json.RawMessage, stale func(string, in
 		uid, *t.RecurrenceID).Scan(&rev, &data) != nil || !stale(*t.RecurrenceID, rev) || json.Unmarshal([]byte(data), &r) != nil {
 		return false
 	}
-	if r.EndDate != nil {
-		return t.Date > *r.EndDate
-	}
-	return !r.Active
+	return !r.Active || (r.EndDate != nil && t.Date > *r.EndDate)
 }
 
 func (s *Store) apply(tx *sql.Tx, uid string, op Op, res OpResult, ex exists, parentOf func(string) *string,
