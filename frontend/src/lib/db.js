@@ -85,35 +85,57 @@ export async function get(kind, id) {
   return r ? flat(r) : null;
 }
 
+// Como `list`, em pares [documento, rev]: para quem lê agora e grava depois passar a `saveMany` a base do que leu.
+export const listRev = async (kind) => (await tx(['entities'], 'readonly', (s) => wrap(s.entities.index('kind').getAll(kind)))).map((r) => [flat(r), r.rev]);
+
+// Detecção de conflito (issue #26). Cada documento local guarda `rev`: o rev do servidor de que a cópia descende
+// (0 = criado aqui e ainda não enviado; ausente = gravado pela versão anterior do app, rev desconhecido).
+// Cada operação da fila parte de um rev (a "base"), que vai no push como `base_rev`. As bases ficam em `meta`
+// (`bases`: seq → rev), FORA do registro da operação: a versão anterior do app manda no push todo campo da operação que
+// não conhece e o servidor daquela versão recusa campo desconhecido; assim, depois de um rollback, a fila gravada por
+// esta versão continua enviável. Sem base conhecida a operação vai sem `base_rev` e vale a regra antiga do servidor.
+const getBases = async (meta) => (await wrap(meta.get('bases')))?.value ?? {};
+
 // Cria ou substitui o documento inteiro. `data` não leva o id.
 export const save = (kind, id, data) => saveMany([{ kind, id, data }]);
 
 export const remove = (kind, id) => saveMany([{ kind, id, remove: true }]);
 
 // Gravar de novo um item recusado é "corrigir": sai da lista de recusados (se o servidor recusar outra vez, volta).
+// Só gravação do usuário: a extensão automática das recorrências não pode apagar um aviso de conflito que ele ainda não viu.
 async function forgetRejected(meta, items) {
   const list = (await wrap(meta.get('rejected')))?.value ?? [];
-  const keep = list.filter((r) => !items.some((i) => i.kind === r.kind && i.id === r.id));
+  const keep = list.filter((r) => !items.some((i) => !i.auto && i.kind === r.kind && i.id === r.id));
   if (keep.length !== list.length) meta.put({ key: 'rejected', value: keep });
 }
 
 // Várias gravações numa transação só (tudo ou nada). item = {kind,id,data} ou {kind,id,remove:true}.
 // `auto: true` no item = gravação que o app fez sozinho (extensão das recorrências), não o usuário: ver replaceAll.
+// `base` no item = rev da versão que quem chama leu (ver listRev); sem ele vale o rev da cópia local neste instante.
 export function saveMany(items) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     const rej = (await wrap(s.meta.get('rejected')))?.value ?? [];
-    for (const { kind, id, data, remove: del, auto } of items) {
+    const bases = await getBases(s.meta);
+    for (const item of items) {
+      const { kind, id, data, remove: del, auto } = item;
+      const cur = await wrap(s.entities.get([kind, id]));
+      const rev = 'base' in item ? item.base : cur ? cur.rev : 0;
+      let op;
       if (del) {
         s.entities.delete([kind, id]);
-        s.outbox.add({ op_id: uuidv7(), kind, id, action: 'delete' });
+        op = { op_id: uuidv7(), kind, id, action: 'delete' };
       } else {
         // create: o servidor nunca teve este documento (não havia cópia local, ou o envio anterior foi recusado).
         // Marca só local (não vai no push); replaceAll usa para não recriar o que foi excluído em outro aparelho.
-        const create = !(await wrap(s.entities.get([kind, id]))) || rej.some((r) => r.action === 'upsert' && r.kind === kind && r.id === id);
-        s.entities.put({ kind, id, data });
-        s.outbox.add({ op_id: uuidv7(), kind, id, action: 'upsert', data, create, ...(auto && { auto }) });
+        // Aviso de conflito não conta: nele a cópia local é a do servidor.
+        const create = !cur || rej.some((r) => !r.conflict && r.action === 'upsert' && r.kind === kind && r.id === id);
+        s.entities.put({ kind, id, data, rev });
+        op = { op_id: uuidv7(), kind, id, action: 'upsert', data, create, ...(auto && { auto }) };
       }
+      const seq = await wrap(s.outbox.add(op));
+      if (rev !== undefined) bases[seq] = rev;
     }
+    s.meta.put({ key: 'bases', value: bases });
     await forgetRejected(s.meta, items);
   });
 }
@@ -126,14 +148,32 @@ export const unsent = async () => (await pending()) + (await getMeta('rejected',
 
 // Resposta do servidor ao lote, numa transação só (tira da fila, registra recusados, descarta cópias, zera cursor):
 // uma queda no meio nunca deixa recusado duplicado nem fila fora de sincronia com o que foi registrado.
-export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = false }, g) {
+// `acked` (em ordem de fila): [{kind,id,seq,rev}] das operações que o servidor aplicou; `rev` é o do documento depois
+// dela. A cópia local e as operações seguintes do MESMO documento passam a partir desse rev (edições encadeadas).
+// `rev` ausente (servidor anterior à #26) apaga a base: o rev ficou desconhecido e as seguintes vão sem `base_rev`.
+// `stale`: [{kind,id,rev,data}] das operações baseadas em versão antiga: a cópia local vira a versão do servidor
+// (as operações seguintes do documento NÃO mudam de base: partem da mesma versão antiga e também são conflito).
+// Aviso de conflito (`conflict` em `rejected`): fica um por documento, com a última versão deste aparelho.
+export function settle({ ack: seqs, rejected = [], drop = [], resetCursor = false, acked = [], stale = [] }, g) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     checkGen(g);
-    seqs.forEach((q) => s.outbox.delete(q));
+    const bases = await getBases(s.meta);
+    if (acked.length) {
+      const ops = await wrap(s.outbox.getAll());
+      for (const a of acked) {
+        for (const o of ops) if (o.seq > a.seq && o.kind === a.kind && o.id === a.id) a.rev === undefined ? delete bases[o.seq] : (bases[o.seq] = a.rev);
+        const cur = await wrap(s.entities.get([a.kind, a.id]));
+        if (cur) s.entities.put({ ...cur, rev: a.rev });
+      }
+    }
+    stale.forEach(({ kind, id, rev, data }) => s.entities.put({ kind, id, data, rev }));
+    seqs.forEach((q) => (s.outbox.delete(q), delete bases[q]));
+    s.meta.put({ key: 'bases', value: bases });
     drop.forEach(([kind, id]) => s.entities.delete([kind, id]));
     if (rejected.length) {
-      const list = (await wrap(s.meta.get('rejected')))?.value ?? [];
-      s.meta.put({ key: 'rejected', value: [...list, ...rejected] });
+      const all = [...((await wrap(s.meta.get('rejected')))?.value ?? []), ...rejected];
+      const newer = (r, i) => all.some((x, j) => j > i && x.conflict && x.kind === r.kind && x.id === r.id);
+      s.meta.put({ key: 'rejected', value: all.filter((r, i) => !r.conflict || !newer(r, i)) });
     }
     if (resetCursor) s.meta.put({ key: 'cursor', value: 0 });
   });
@@ -145,7 +185,8 @@ export function dismissRejectedAt(i) {
     const list = (await wrap(s.meta.get('rejected')))?.value ?? [];
     const [r] = list.splice(i, 1);
     s.meta.put({ key: 'rejected', value: list });
-    if (r?.action === 'upsert') s.entities.delete([r.kind, r.id]); // a cópia local nunca chegou ao servidor
+    // a cópia local nunca chegou ao servidor (num conflito ela JÁ é a do servidor: fica)
+    if (r?.action === 'upsert' && !r.conflict) s.entities.delete([r.kind, r.id]);
     s.meta.put({ key: 'cursor', value: 0 }); // o próximo pull reconcilia com o que o servidor tem
     return r;
   });
@@ -153,11 +194,12 @@ export function dismissRejectedAt(i) {
 
 export const pending = () => tx(['outbox'], 'readonly', (s) => wrap(s.outbox.count()));
 
-export const nextOps = (n) => tx(['outbox'], 'readonly', (s) => wrap(s.outbox.getAll(null, n)));
-
-export const ack = (seqs) =>
-  tx(['outbox'], 'readwrite', (s) => {
-    seqs.forEach((q) => s.outbox.delete(q));
+// As operações saem com `base_rev` (quando há base conhecida): é só em memória, para o push.
+export const nextOps = (n) =>
+  tx(['outbox', 'meta'], 'readonly', async (s) => {
+    const ops = await wrap(s.outbox.getAll(null, n));
+    const bases = await getBases(s.meta);
+    return ops.map((o) => (o.seq in bases ? { ...o, base_rev: bases[o.seq] } : o));
   });
 
 export async function getMeta(key, dflt = null) {
@@ -169,16 +211,19 @@ export const setMeta = (key, value) => tx(['meta'], 'readwrite', (s) => s.meta.p
 
 // Aplica o pull. Itens com alteração local ainda não enviada NÃO são sobrescritos:
 // a versão do usuário vai para o servidor no próximo envio e volta no pull seguinte.
-export function applyChanges(changes, cursor, g) {
+// Item na fila também mantém o `rev` antigo: é a base em que a edição foi feita, e é com ela que o servidor decide
+// se houve conflito. `stamped`: esta é a última página de um pull; a cópia local inteira já tem `rev` (ver sync.pull).
+export function applyChanges(changes, cursor, g, stamped) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     checkGen(g); // a geração é conferida DENTRO da transação: um wipe entre o fetch e aqui aborta tudo
     const queued = new Set((await wrap(s.outbox.getAll())).map((o) => o.kind + '/' + o.id));
     for (const c of changes) {
       if (queued.has(c.kind + '/' + c.id)) continue;
       if (c.deleted) s.entities.delete([c.kind, c.id]);
-      else s.entities.put({ kind: c.kind, id: c.id, data: c.data });
+      else s.entities.put({ kind: c.kind, id: c.id, data: c.data, rev: c.rev });
     }
     s.meta.put({ key: 'cursor', value: cursor });
+    if (stamped) s.meta.put({ key: 'revs', value: true });
   });
 }
 
@@ -192,7 +237,9 @@ export function applyChanges(changes, cursor, g) {
 // em outro aparelho. Para regra que o servidor tem, vale a dele: saem da fila a regravação automática e as ocorrências
 // que ela gerou; o app estende de novo depois do sync, sobre a regra do servidor. Nada que o usuário gravou sai: se há
 // na fila qualquer operação não automática da regra, ela e suas ocorrências ficam; ocorrência que o usuário tocou fica.
-// ponytail: fila gravada por versão anterior do app não tem a marca e segue como antes; resolve com a issue #26.
+// ponytail: fila gravada por versão anterior do app não tem a marca e segue como antes.
+// O que fica na fila mantém a base (`meta.bases`) e a cópia local com o `rev` antigo: o reenvio é julgado pelo rev que
+// este aparelho realmente tinha, e não pelo cursor novo (issue #26): edição do usuário sobre a cópia trocada vira conflito.
 export function replaceAll(changes, cursor, g) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     checkGen(g);
@@ -201,7 +248,7 @@ export function replaceAll(changes, cursor, g) {
     const alive = new Set([...server.values()].filter((c) => !c.deleted).map(key)); // existe no servidor (ou vai existir, pela fila)
     const list = (await wrap(s.meta.get('rejected')))?.value ?? [];
     const queued = new Set();
-    const parked = new Set(list.filter((r) => r.action === 'upsert').map(key)); // recusados: a cópia local espera o usuário
+    const parked = new Set(list.filter((r) => r.action === 'upsert' && !r.conflict).map(key)); // recusados: a cópia local espera o usuário
     const gone = new Map();
     const ops = await wrap(s.outbox.getAll());
     const manual = new Set(ops.filter((o) => !o.auto).map(key)); // o usuário mexeu neste documento
@@ -234,10 +281,11 @@ export function replaceAll(changes, cursor, g) {
     for (const [k, c] of server) {
       if (queued.has(k)) continue;
       if (c.deleted) s.entities.delete([c.kind, c.id]);
-      else s.entities.put({ kind: c.kind, id: c.id, data: c.data });
+      else s.entities.put({ kind: c.kind, id: c.id, data: c.data, rev: c.rev });
     }
     if (gone.size) s.meta.put({ key: 'rejected', value: [...list, ...gone.values()] });
     s.meta.put({ key: 'cursor', value: cursor });
+    s.meta.put({ key: 'revs', value: true });
   });
 }
 
@@ -274,6 +322,7 @@ export const resetLocal = () => (
     s.outbox.clear();
     s.meta.delete('rejected');
     s.meta.delete('cursor');
+    s.meta.delete('bases');
   })
 );
 

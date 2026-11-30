@@ -1,5 +1,5 @@
 <script>
-  import { app, dismissRejected } from './lib/app.svelte.js';
+  import { app, dismissRejected, keepMine } from './lib/app.svelte.js';
   import { sync } from './lib/sync.js';
   import { api } from './lib/api.js';
   import { toCSV } from './lib/csv.js';
@@ -38,10 +38,20 @@
   }
 
   const NAMES = { account: 'Conta', category: 'Categoria', recurrence: 'Recorrência', transaction: 'Lançamento' };
+  const current = (r) => app[{ account: 'accounts', category: 'categories', recurrence: 'recurrences', transaction: 'transactions' }[r.kind]].find((x) => x.id === r.id);
   const describe = (r) => {
-    const doc = app[{ account: 'accounts', category: 'categories', recurrence: 'recurrences', transaction: 'transactions' }[r.kind]].find((x) => x.id === r.id);
+    const doc = current(r);
     const name = doc?.name ?? doc?.description ?? r.label; // excluído em outro aparelho: o rótulo foi guardado com o recusado
     return `${NAMES[r.kind]}${name ? ` "${name}"` : ''}`;
+  };
+  // Conflito (issue #26): em que a versão deste aparelho difere da que ficou valendo, com os nomes que a pessoa vê nas telas.
+  const FIELDS = { name: 'nome', description: 'descrição', amount_cents: 'valor', date: 'data', status: 'efetivado', notes: 'notas', account_id: 'conta',
+    transfer_account_id: 'conta de destino', category_id: 'categoria', parent_id: 'categoria-mãe', kind: 'tipo', type: 'tipo', initial_balance_cents: 'saldo inicial',
+    archived: 'arquivada', color: 'cor', frequency: 'ritmo', interval_n: 'ritmo', start_date: 'início', end_date: 'data final', active: 'encerrada' };
+  const differs = (r) => {
+    const cur = current(r);
+    const names = cur && r.data ? [...new Set(Object.keys(FIELDS).filter((k) => (r.data[k] ?? null) !== (cur[k] ?? null)).map((k) => FIELDS[k]))] : [];
+    return names.length ? `. A sua versão é diferente em: ${names.join(', ')}.` : '';
   };
 
   // Exportar e excluir a conta (LGPD): o servidor é a fonte; precisa de rede.
@@ -130,12 +140,20 @@
   <section class="sec">
     <h2>Recusados pelo servidor ({app.rejected.length})</h2>
     <p class="muted small">Estas alterações não foram aceitas e não entram nos saldos. Descarte para voltar ao que o servidor tem, ou edite o item e salve de novo.</p>
+    {#if app.rejected.some((r) => r.conflict)}<p class="muted small">Quando o item mudou em outro aparelho, nada foi perdido: ele segue valendo como ficou lá, e você escolhe entre usar a sua versão ou deixar como está.</p>{/if}
     <Card pad={false}>
       <ul>
         {#each app.rejected as r, i (i)}
           <li>
-            <div class="grow"><strong>{describe(r)}</strong><span class="muted small">{r.error}</span></div>
-            <Button variant="secondary" size="sm" onclick={() => dismissRejected(i)}>Descartar</Button>
+            <div class="grow"><strong>{describe(r)}</strong><span class="muted small">{r.error}{r.conflict ? differs(r) : ''}</span></div>
+            {#if r.conflict}
+              <div class="acts">
+                <Button variant="secondary" size="sm" onclick={() => keepMine(i)}>{r.action === 'delete' ? 'Excluir' : 'Usar a minha'}</Button>
+                <Button variant="secondary" size="sm" onclick={() => dismissRejected(i)}>Deixar como está</Button>
+              </div>
+            {:else}
+              <Button variant="secondary" size="sm" onclick={() => dismissRejected(i)}>Descartar</Button>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -179,6 +197,7 @@
   ul { list-style: none; margin: 0; padding: 0; }
   li { display: flex; align-items: center; gap: var(--space-3); padding: var(--row-pad); }
   li + li { border-top: var(--bw-1) solid var(--border-subtle); }
+  .acts { display: grid; gap: var(--space-2); }
   form { display: flex; flex-direction: column; gap: var(--space-3); }
   .actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); }
 </style>

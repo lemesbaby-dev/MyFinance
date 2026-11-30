@@ -10,9 +10,12 @@ const db = await import('./db.js');
 const { sync, save, remove } = await import('./sync.js');
 const { uuidv7 } = await import('./uuid.js');
 
-// Servidor falso com a mesma semântica do real: dup por op_id, rev crescente, tombstone.
+// Servidor falso com a mesma semântica do real: dup por op_id, rev crescente, tombstone e, com `base_rev` na operação,
+// a regra da issue #26 (reimplementação em JS de store/sync.go `apply`; a fonte da verdade é o Go, testado em baserev_test.go).
+// `old: true` = servidor anterior à #26 (rollback): recusa o campo `base_rev` e não devolve `rev` nos resultados.
 function fakeServer() {
-  const s = { rev: 0, gcRev: 0, rows: new Map(), seen: new Set(), online: true, loseResponse: false, forced: {}, applied: [], page: Infinity };
+  const s = { rev: 0, gcRev: 0, rows: new Map(), seen: new Set(), online: true, loseResponse: false, forced: {}, applied: [], page: Infinity, old: false, posts: 0 };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   // GC do servidor real: descarta os tombstones e guarda o maior rev descartado.
   s.gc = () => {
     for (const [k, r] of s.rows) if (r.deleted) (s.rows.delete(k), (s.gcRev = Math.max(s.gcRev, r.rev)));
@@ -24,18 +27,30 @@ function fakeServer() {
     let body;
     if (init.method === 'POST') {
       const sent = JSON.parse(init.body);
-      // o servidor real recusa campo desconhecido: marcas locais da fila (seq, create) não podem vazar
-      if (sent.ops.some((op) => Object.keys(op).some((k) => !['op_id', 'kind', 'id', 'action', 'data'].includes(k)))) {
-        return { ok: false, status: 400, json: async () => ({ error: 'JSON inválido: campo desconhecido' }) };
-      }
+      s.posts++;
+      // o servidor real recusa campo desconhecido: marcas locais da fila (seq, create, auto) não podem vazar
+      const known = ['op_id', 'kind', 'id', 'action', 'data', ...(s.old ? [] : ['base_rev'])];
+      const bad = sent.ops.flatMap((op) => Object.keys(op)).find((k) => !known.includes(k));
+      if (bad) return { ok: false, status: 400, json: async () => ({ error: `JSON inválido: json: unknown field "${bad}"` }) };
       if ((sent.cursor ?? 0) < s.gcRev) return resync;
+      const own = new Map(); // rev que este lote deixou em cada documento
       const results = sent.ops.map((op) => {
-        if (s.seen.has(op.op_id)) return { op_id: op.op_id, status: 'dup' };
+        const k = op.kind + '/' + op.id;
+        const row = s.rows.get(k);
+        const res = (status, rev) => (rev !== undefined && own.set(k, rev), { op_id: op.op_id, status, ...(!s.old && rev !== undefined && { rev }) });
+        const same = row && (op.action === 'delete' ? row.deleted : !row.deleted && eq(row.data, op.data));
+        if (s.seen.has(op.op_id)) return res('dup', same ? row.rev : undefined);
         if (s.forced[op.id]) return { op_id: op.op_id, status: s.forced[op.id], error: 'forçado' }; // só `ok` entra em seen
+        if (op.action === 'upsert' && row?.deleted) return res('gone');
+        const base = own.has(k) && op.base_rev !== undefined ? own.get(k) : op.base_rev;
+        if (base !== undefined && row && !row.deleted) {
+          if (same) return (s.seen.add(op.op_id), res('ok', row.rev));
+          if (base < row.rev) return { ...res('stale'), rev: row.rev, data: row.data };
+        }
         s.seen.add(op.op_id);
         s.applied.push(op);
-        s.rows.set(op.kind + '/' + op.id, { kind: op.kind, id: op.id, rev: ++s.rev, deleted: op.action === 'delete', data: op.data ?? {} });
-        return { op_id: op.op_id, status: 'ok' };
+        s.rows.set(k, { kind: op.kind, id: op.id, rev: ++s.rev, deleted: op.action === 'delete', data: op.data ?? {} });
+        return res('ok', s.rev);
       });
       if (s.loseResponse) throw new TypeError('rede caiu depois de aplicar');
       body = { results };
@@ -519,4 +534,278 @@ test('requeueAll marca tudo como criação (o servidor restaurado perdeu os docu
   assert.equal(await db.pending(), 0);
   await db.requeueAll();
   assert.deepEqual((await db.nextOps(10)).map((o) => [o.id, o.create]), [['a', true]]);
+});
+
+// ---------- issue #26: conflito por base_rev (o que este aparelho gravou sobre uma versão que já mudou) ----------
+
+// outro aparelho grava direto no servidor
+const other = (kind, id, data, deleted = false) => srv.rows.set(kind + '/' + id, { kind, id, rev: ++srv.rev, deleted, data });
+const txd = (over = {}) => ({ description: 'Mercado', amount_cents: 1500, notes: '', ...over });
+const row = (id) => srv.rows.get('transaction/' + id);
+const rejected = () => db.getMeta('rejected', []);
+// este aparelho tem `t1` em dia e fica sem rede
+async function seeded() {
+  other('transaction', 't1', txd());
+  assert.deepEqual(await sync(), { ok: true });
+  srv.online = false;
+  return row('t1').rev;
+}
+
+for (const [name, mine, theirs] of [['campos diferentes', { notes: 'do aparelho B' }, { amount_cents: 2000 }], ['o mesmo campo', { amount_cents: 3000 }, { amount_cents: 2000 }]]) {
+  test(`#26 dois aparelhos offline editam o mesmo lançamento (${name}): nada some em silêncio e o usuário escolhe`, async () => {
+    const base = await seeded();
+    await save('transaction', 't1', txd(mine)); // aparelho B, offline
+    await sync();
+    other('transaction', 't1', txd(theirs)); // aparelho A chegou primeiro
+    srv.online = true;
+    assert.deepEqual(await sync(), { ok: true });
+    assert.equal(await db.pending(), 0);
+    assert.deepEqual(row('t1').data, txd(theirs), 'a edição de A não foi sobrescrita');
+    assert.deepEqual(srv.applied.length, 0, 'nada deste aparelho foi aplicado');
+    const { id, ...local } = await db.get('transaction', 't1');
+    assert.deepEqual(local, txd(theirs), 'a cópia local passa a ser a que ficou valendo');
+    const rej = await rejected();
+    assert.deepEqual(rej.map((r) => [r.kind, r.id, r.action, r.conflict, r.label]), [['transaction', 't1', 'upsert', true, 'Mercado']]);
+    assert.deepEqual(rej[0].data, txd(mine), 'a versão deste aparelho fica guardada para o usuário decidir');
+    assert.match(rej[0].error, /outro aparelho/);
+
+    // "usar a minha": regrava a versão deste aparelho sobre a atual
+    await save('transaction', 't1', rej[0].data);
+    assert.deepEqual(await rejected(), [], 'regravar resolve o aviso');
+    assert.deepEqual(await sync(), { ok: true });
+    assert.deepEqual(row('t1').data, txd(mine));
+    assert.ok(srv.applied[0].base_rev > base, 'a regravação parte do rev atual, não do antigo');
+    assert.deepEqual(await rejected(), []);
+  });
+}
+
+test('#26 "deixar como está": descartar o aviso de conflito mantém a cópia local (que é a do servidor)', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B' }));
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  srv.online = true;
+  await sync();
+  assert.equal((await db.dismissRejectedAt(0)).conflict, true);
+  assert.deepEqual(await rejected(), []);
+  assert.equal((await db.get('transaction', 't1')).amount_cents, 2000, 'descartar um conflito não apaga o lançamento');
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal((await db.get('transaction', 't1')).amount_cents, 2000);
+});
+
+test('#26 a mesma edição nos dois aparelhos não é conflito', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ amount_cents: 2000 }));
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.equal(await db.pending(), 0);
+});
+
+test('#26 excluir aqui × editar lá: a exclusão não é aplicada, o item volta e o usuário decide', async () => {
+  await seeded();
+  await remove('transaction', 't1');
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(row('t1').deleted, false, 'a edição do outro aparelho não sumiu');
+  assert.equal((await db.get('transaction', 't1')).amount_cents, 2000, 'o item volta para a cópia local');
+  const rej = await rejected();
+  assert.deepEqual(rej.map((r) => [r.id, r.action, r.conflict]), [['t1', 'delete', true]]);
+  // "excluir": agora sobre a versão atual
+  await remove('transaction', 't1');
+  assert.deepEqual(await rejected(), []);
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(row('t1').deleted, true);
+});
+
+test('#26 editar aqui × excluir lá: continua "foi excluído em outro aparelho"', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B' }));
+  other('transaction', 't1', {}, true);
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(row('t1').deleted, true, 'a edição não ressuscita o lançamento');
+  assert.deepEqual((await rejected()).map((r) => [r.id, r.error, r.conflict]), [['t1', 'foi excluído em outro aparelho', undefined]]);
+  assert.equal(await db.get('transaction', 't1'), null);
+});
+
+test('#26 edições encadeadas offline do mesmo documento não conflitam entre si', async () => {
+  const base = await seeded();
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  await save('transaction', 't1', txd({ amount_cents: 2 }));
+  await save('transaction', 't1', txd({ amount_cents: 3 }));
+  await save('transaction', 'novo', txd({ description: 'criado' })); // criar, editar e excluir na mesma fila
+  await save('transaction', 'novo', txd({ description: 'editado' }));
+  await remove('transaction', 'novo');
+  await save('transaction', 't2', txd({ description: 'fica' }));
+  await save('transaction', 't2', txd({ description: 'fica mesmo' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.deepEqual(srv.applied.map((o) => o.base_rev), [base, base, base, 0, 0, 0, 0, 0], 'todas partem do rev que o aparelho tinha');
+  assert.equal(row('t1').data.amount_cents, 3);
+  assert.equal(row('novo').deleted, true);
+  assert.equal(row('t2').data.description, 'fica mesmo');
+  // depois do envio a cópia local sabe o rev novo: a próxima edição não é conflito, mesmo sem pull
+  await save('transaction', 't1', txd({ amount_cents: 4 }));
+  assert.equal((await db.nextOps(1))[0].base_rev, row('t1').rev);
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+});
+
+test('#26 fila grande em vários lotes: a cadeia do mesmo documento atravessa os lotes', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  await db.saveMany(Array.from({ length: 250 }, (_, i) => ({ kind: 'account', id: 'n' + i, data: { ...acc, name: 'n' + i } })));
+  await save('transaction', 't1', txd({ amount_cents: 2 })); // cai no 2º lote, com a base antiga
+  await remove('account', 'n3');
+  srv.online = true;
+  srv.posts = 0;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.ok(srv.posts >= 2, 'foram pelo menos dois lotes');
+  assert.deepEqual(await rejected(), []);
+  assert.equal(row('t1').data.amount_cents, 2);
+  assert.equal(srv.rows.get('account/n3').deleted, true);
+  const [first, second] = srv.applied.filter((o) => o.id === 't1');
+  assert.ok(second.base_rev > first.base_rev, 'a 2ª edição foi enviada com o rev que a 1ª deixou');
+});
+
+test('#26 resposta perdida e reenvio: a cadeia continua, inclusive no lote seguinte', async () => {
+  await seeded();
+  srv.online = true;
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  await db.saveMany(Array.from({ length: 250 }, (_, i) => ({ kind: 'account', id: 'n' + i, data: { ...acc, name: 'n' + i } })));
+  srv.loseResponse = true;
+  assert.equal((await sync()).ok, false); // o 1º lote foi aplicado; o app não soube
+  assert.equal(row('t1').data.amount_cents, 1);
+  await save('transaction', 't1', txd({ amount_cents: 2 })); // nova edição, ainda com a base antiga
+  srv.loseResponse = false;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), [], 'a própria escrita não é conflito');
+  assert.equal(row('t1').data.amount_cents, 2);
+  assert.equal(srv.applied.filter((o) => o.id === 't1').length, 2, 'cada edição aplicada uma única vez');
+});
+
+test('#26 resposta perdida e outro aparelho edita antes do reenvio: a edição seguinte é conflito, não sobrescreve', async () => {
+  await seeded();
+  srv.online = true;
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  srv.loseResponse = true;
+  await sync();
+  srv.loseResponse = false;
+  other('transaction', 't1', txd({ notes: 'de A' }));
+  await save('transaction', 't1', txd({ amount_cents: 2 }));
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(row('t1').data, txd({ notes: 'de A' }));
+  assert.deepEqual((await rejected()).map((r) => [r.id, r.conflict, r.data.amount_cents]), [['t1', true, 2]]);
+});
+
+test('#26 ressincronização 409: a edição feita sobre a cópia antiga vira conflito, não sobe com o cursor novo', async () => {
+  other('account', 'lixo', acc);
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B, muito tempo offline' }));
+  await save('transaction', 't2', txd({ description: 'criado offline' }));
+  await sync();
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  other('account', 'lixo', {}, true);
+  srv.gc(); // o marco do GC passa do cursor deste aparelho
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(row('t1').data, txd({ amount_cents: 2000 }), 'a edição do outro aparelho fica');
+  assert.equal((await db.get('transaction', 't1')).amount_cents, 2000);
+  assert.deepEqual((await rejected()).map((r) => [r.id, r.conflict, r.data.notes]), [['t1', true, 'B, muito tempo offline']]);
+  assert.equal(row('t2').data.description, 'criado offline', 'o resto da fila segue');
+  assert.equal(await db.pending(), 0);
+});
+
+test('#26 dois avisos de conflito do mesmo documento viram um, com a última versão deste aparelho', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ amount_cents: 1 }));
+  await save('transaction', 't1', txd({ amount_cents: 2 }));
+  other('transaction', 't1', txd({ notes: 'de A' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual((await rejected()).map((r) => r.data.amount_cents), [2]);
+  assert.equal((await db.get('transaction', 't1')).notes, 'de A');
+});
+
+test('#26 gravação automática (auto) baseada em versão antiga é descartada sem aviso; `base` vem de quem leu', async () => {
+  const base = await seeded();
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  srv.online = true;
+  await sync(); // a cópia local já é a nova…
+  // …mas a gravação automática foi calculada sobre o que leu antes (corrida ler → gravar): leva a base do que leu
+  await db.saveMany([{ kind: 'transaction', id: 't1', data: txd({ notes: 'auto' }), auto: true, base }]);
+  assert.equal((await db.nextOps(1))[0].base_rev, base);
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), [], 'sem aviso: não foi o usuário');
+  assert.deepEqual(row('t1').data, txd({ amount_cents: 2000 }));
+  const { id, ...local } = await db.get('transaction', 't1');
+  assert.deepEqual(local, txd({ amount_cents: 2000 }), 'a cópia local volta a ser a do servidor');
+});
+
+test('#26 servidor antigo (rollback): o lote é reenviado sem base_rev e a fila não se perde', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B' }));
+  await save('transaction', 't2', txd());
+  srv.online = true;
+  srv.old = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), [], 'nada vira recusado');
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(srv.applied.map((o) => [o.id, 'base_rev' in o]), [['t1', false], ['t2', false]]);
+  assert.equal(row('t1').data.notes, 'B');
+  // servidor atualizado de novo: volta a mandar base_rev
+  srv.old = false;
+  const before = row('t1').rev; // o servidor antigo não devolveu o rev; quem trouxe foi o pull
+  await save('transaction', 't1', txd({ notes: 'B2' }));
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(srv.applied.at(-1).base_rev, before);
+});
+
+test('#26 a fila gravada por esta versão não leva campo que o app anterior mandaria no push', async () => {
+  await seeded();
+  await save('transaction', 't1', txd({ notes: 'B' }));
+  await remove('transaction', 't1');
+  const idb = await db.openDb();
+  const ops = await new Promise((ok, fail) => {
+    const r = idb.transaction('outbox').objectStore('outbox').getAll();
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => fail(r.error);
+  });
+  assert.equal(ops.length, 2);
+  // o app anterior tira só seq, create e auto antes de enviar; o servidor anterior recusa qualquer outro campo
+  for (const op of ops) assert.deepEqual(Object.keys(op).filter((k) => !['seq', 'create', 'auto', 'op_id', 'kind', 'id', 'action', 'data'].includes(k)), []);
+});
+
+test('#26 cópia local gravada pela versão anterior (sem rev): o 1º pull relê tudo e carimba; antes disso vai sem base_rev', async () => {
+  other('transaction', 't1', txd());
+  other('transaction', 't2', txd());
+  await db.applyChanges([...srv.rows.values()].map(({ rev, ...c }) => c), srv.rev); // como o app anterior gravava
+  await save('transaction', 't1', txd({ notes: 'editado antes do 1º pull' }));
+  assert.equal('base_rev' in (await db.nextOps(1))[0], false, 'sem rev conhecido: caminho antigo');
+  const since = [];
+  const f = globalThis.fetch;
+  globalThis.fetch = (url, init) => (init.method === 'GET' && since.push(new URL(url, 'http://x').searchParams.get('since')), f(url, init));
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(since[0], '0', 'relê desde o início uma vez');
+  await save('transaction', 't1', txd({ notes: 'de novo' }));
+  await save('transaction', 't2', txd({ notes: 'x' }));
+  assert.deepEqual((await db.nextOps(2)).map((o) => o.base_rev), [row('t1').rev, row('t2').rev]);
+  since.length = 0;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.notEqual(since[0], '0', 'depois de carimbado o pull volta a ser incremental');
+});
+
+test('#26 cópia sem rev e servidor restaurado de backup: a releitura inicial não esconde a restauração', async () => {
+  await save('account', 'a1', acc);
+  await sync();
+  await db.setMeta('revs', false); // como se a cópia viesse da versão anterior
+  await db.setMeta('cursor', 50);
+  srv.rows.clear();
+  srv.rev = 0;
+  srv.seen.clear();
+  assert.deepEqual(await sync(), { ok: true });
+  assert.equal(srv.rows.has('account/a1'), true, 'a cópia local voltou para o servidor');
 });

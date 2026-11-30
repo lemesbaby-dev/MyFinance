@@ -31,7 +31,8 @@ async function load() {
   const [accounts, categories, recurrences, transactions, rejected] = await Promise.all([
     db.list('account'), db.list('category'), db.list('recurrence'), db.list('transaction'), db.getMeta('rejected', []),
   ]);
-  const rejectedIds = new Set(rejected.filter((r) => r.action === 'upsert').map((r) => r.id));
+  // conflito (issue #26) não entra: nele a cópia local é a versão do servidor, que vale nos saldos
+  const rejectedIds = new Set(rejected.filter((r) => r.action === 'upsert' && !r.conflict).map((r) => r.id));
   Object.assign(app, { accounts, categories, recurrences, transactions, rejected, rejectedIds });
 }
 
@@ -70,14 +71,18 @@ export const extendRecurrences = () => serial(async () => {
   const h = horizon(todayISO());
   const items = [];
   const rejected = await db.getMeta('rejected', []);
-  for (const rec of await db.list('recurrence')) { // lê do banco: a cópia em memória pode estar velha
+  for (const [rec, base] of await db.listRev('recurrence')) { // lê do banco: a cópia em memória pode estar velha
     // regra recusada espera o usuário (descartar ou salvar de novo): regravá-la aqui a reenviaria sozinha, todo dia
-    if (rejected.some((r) => r.kind === 'recurrence' && r.id === rec.id)) continue;
+    // (aviso de conflito não segura: a cópia local já é a do servidor)
+    if (rejected.some((r) => !r.conflict && r.kind === 'recurrence' && r.id === rec.id)) continue;
     const m = materialize(rec, h, uuidv7);
     if ((m.generated_until ?? '') <= (rec.generated_until ?? '')) continue; // nunca regrava com valor menor/igual
-    items.push(...m.txs.map((t) => put('transaction', t.id, t.data)), put('recurrence', rec.id, { ...doc(rec), generated_until: m.generated_until }));
+    // base: o rev da regra que foi LIDA aqui. Se a cópia local mudar entre esta leitura e a gravação (um pull no meio),
+    // ou se a regra mudou em outro aparelho, o servidor recusa esta regravação (`stale`) em vez de deixá-la sobrescrever
+    // descrição, valor ou data final com a cópia antiga; o app fica com a regra do servidor e estende de novo (issue #26).
+    items.push(...m.txs.map((t) => put('transaction', t.id, t.data)), { ...put('recurrence', rec.id, { ...doc(rec), generated_until: m.generated_until }), base });
   }
-  // auto: marca local da fila (ver db.replaceAll): numa ressincronização completa esta extensão é descartada e refeita
+  // auto: marca local da fila: `stale` não vira aviso, e numa ressincronização completa esta extensão é descartada e refeita (db.replaceAll)
   if (items.length) await sync.saveMany(items.map((i) => ({ ...i, auto: true })));
   await reload();
 });
@@ -485,4 +490,13 @@ export async function dismissRejected(i) {
   await db.dismissRejectedAt(i);
   await reload();
   sync.sync().catch(() => {});
+}
+
+// Conflito (issue #26), "usar a minha": regrava a versão deste aparelho (ou refaz a exclusão) sobre a que ficou valendo.
+// Gravar de novo já tira o aviso da lista (db.saveMany), na mesma transação.
+export async function keepMine(i) {
+  const r = $state.snapshot(app.rejected[i]); // objeto puro: o IndexedDB não clona o proxy do estado
+  if (!r?.conflict) return;
+  await (r.action === 'delete' ? sync.remove(r.kind, r.id) : sync.save(r.kind, r.id, r.data));
+  await reload();
 }

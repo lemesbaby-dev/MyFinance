@@ -438,18 +438,33 @@ function fakeServer(protect) {
       return { changes, cursor: changes.at(-1)?.rev ?? since, more: false, rev: s.rev };
     }
     const { ops, cursor = 0 } = JSON.parse(init.body);
+    // servidor antigo (sem `protect`) é também anterior à issue #26: recusa o campo `base_rev`, como qualquer desconhecido
+    if (!protect && ops.some((o) => 'base_rev' in o)) return { http: 400, error: 'JSON inválido: json: unknown field "base_rev"' };
     if (cursor < s.gcRev) return resync;
     const verdict = new Map(); // decidido no 1º contato do lote com a regra: o próprio lote não a "atualiza"
     const stale = (id, rev) => protect && (verdict.has(id) ? verdict : verdict.set(id, rev > cursor)).get(id);
     const min = (a, b) => (a && b ? (a < b ? a : b) : a ?? b);
+    const own = new Map(); // issue #26: rev que este lote deixou em cada documento (base das operações seguintes dele)
     return { results: ops.map((op) => {
       s.ops.push(op);
-      const res = (status) => ({ op_id: op.op_id, status });
+      const k = op.kind + '/' + op.id;
+      const res = (status, rev) => (rev !== undefined && own.set(k, rev), { op_id: op.op_id, status, ...(protect && rev !== undefined && { rev }) });
       const old = row(op.kind, op.id);
-      if (op.action === 'delete') return (old && !old.deleted && s.del(op.kind, op.id), res('ok'));
+      // issue #26 (`apply` em store/sync.go): operação com `base_rev` anterior ao rev do documento não é aplicada (`stale`)
+      const base = own.has(k) && op.base_rev !== undefined ? own.get(k) : op.base_rev;
+      const behind = base !== undefined && old && !old.deleted && base < old.rev;
+      const conflict = () => ({ ...res('stale'), rev: old.rev, data: old.data });
+      if (op.action === 'delete') {
+        if (!old || old.deleted) return res('ok');
+        return behind ? conflict() : (s.del(op.kind, op.id), res('ok', s.rev));
+      }
       if (old?.deleted) return res('gone');
       let data = op.data;
-      if (op.kind === 'recurrence' && stale(op.id, old?.rev ?? 0) && old) {
+      if (base !== undefined && old) {
+        if (JSON.stringify(old.data) === JSON.stringify(data)) return res('ok', old.rev);
+        if (behind) return conflict();
+      }
+      if (op.kind === 'recurrence' && stale(op.id, old?.rev ?? 0) && old && base === undefined) {
         const c = old.data;
         data = { ...data, end_date: min(c.end_date, data.end_date), active: c.active && data.active,
           generated_until: [c.generated_until ?? '', data.generated_until ?? ''].sort()[1] || null };
@@ -462,7 +477,7 @@ function fakeServer(protect) {
         if (s.live('transaction').some((t) => t.recurrence_id === data.recurrence_id && t.date === data.date)) return res('conflict');
       }
       s.put(op.kind, op.id, data);
-      return res('ok');
+      return res('ok', s.rev);
     }) };
   };
   return s;
@@ -559,7 +574,8 @@ async function offlineThenSync(ending, { ruleFirst = false, gc = false } = {}) {
     const r1 = await db.get('recurrence', 'r1');
     const m = materialize(r1, horizon(todayISO()), uuidv7);
     const { id, ...data } = r1;
-    await db.saveMany([{ kind: 'recurrence', id, data: { ...data, generated_until: m.generated_until } }, ...m.txs.map((t) => ({ kind: 'transaction', id: t.id, data: t.data }))]);
+    // com a marca `auto`, como a extensão de verdade grava: sem ela seria edição do usuário e, desde a #26, viraria aviso de conflito
+    await db.saveMany([{ kind: 'recurrence', id, data: { ...data, generated_until: m.generated_until } }, ...m.txs.map((t) => ({ kind: 'transaction', id: t.id, data: t.data }))].map((i) => ({ ...i, auto: true })));
   }
   await A.init({ id: 'u1', email: 'a@x.com' });
   await settle(); // offline: o app abre e estende com a cópia que tem
@@ -699,6 +715,85 @@ test('#29 um aparelho só: criar, encerrar e reabrir a regra seguem valendo com 
   assert.deepEqual(plain(app.rejected), []);
   assert.deepEqual(plain(app.transactions), srv.live('transaction'));
   noDuplicates();
+});
+
+// ---------- issue #26: conflito por base_rev, visto pelo app ----------
+
+// B (este app) parou há 2 meses sem ninguém ter encerrado nada; A, no servidor, muda `over` na regra r1. B abre SEM rede.
+async function ruleEditedElsewhere(over) {
+  const was = await twoDevices(true, 'none');
+  const { id, ...r1 } = was.recs[0];
+  srv.put('recurrence', 'r1', { ...r1, ...over });
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle(); // offline: o app estende com a cópia que tem
+  assert.ok(occ('r1').some((t) => t.date > was.genOld), 'offline o app segue estendendo');
+  return was;
+}
+
+test('#26 repetição editada num aparelho e estendida automaticamente em outro: a edição fica, sem aviso e sem duplicar', async () => {
+  await ruleEditedElsewhere({ description: 'Aluguel novo', amount_cents: 20000 });
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), [], 'extensão automática não vira aviso');
+  const r1 = srv.live('recurrence')[0];
+  assert.deepEqual([r1.description, r1.amount_cents], ['Aluguel novo', 20000], 'a extensão da cópia antiga não sobrescreveu a regra');
+  assert.equal(r1.generated_until, horizon(todayISO()), 'e a extensão foi refeita sobre a regra atual');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  noDuplicates();
+  const n = srv.ops.length;
+  await settle();
+  assert.equal(srv.ops.length, n, 'sem laço: nada é reenviado depois');
+});
+
+test('#26 repetição editada nos dois aparelhos: aviso com as duas saídas; não sai dos saldos nem para de estender', async () => {
+  const was = await ruleEditedElsewhere({ description: 'de A' });
+  const { id, ...mine } = rule('r1');
+  await sync.save('recurrence', 'r1', { ...mine, amount_cents: 777 }); // o usuário edita a regra em B, offline
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual([srv.live('recurrence')[0].description, srv.live('recurrence')[0].amount_cents], ['de A', was.recs[0].amount_cents], 'a edição de A não foi sobrescrita');
+  assert.deepEqual(app.rejected.map((r) => [r.kind, r.id, r.action, r.conflict, r.data.amount_cents]), [['recurrence', 'r1', 'upsert', true, 777]]);
+  assert.equal(app.rejectedIds.size, 0, 'conflito não tira o item dos saldos: a cópia local é a do servidor');
+  assert.equal(app.status.rejected, 1, 'mas conta no aviso da barra de status');
+  assert.deepEqual([rule('r1').description, rule('r1').generated_until], ['de A', horizon(todayISO())], 'e a repetição segue sendo estendida');
+
+  await A.keepMine(0); // "Usar a minha"
+  assert.deepEqual(plain(app.rejected), []);
+  await settle();
+  assert.deepEqual([srv.live('recurrence')[0].description, srv.live('recurrence')[0].amount_cents], ['Aluguel', 777], 'vale a versão deste aparelho, inteira');
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+});
+
+test('#26 lançamento: excluir aqui × editar lá volta para a lista; "Excluir" (usar a minha) exclui de vez; "Deixar como está" mantém', async () => {
+  srv = fakeServer(true);
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  for (const d of ['um', 'dois']) await A.saveTx(null, { kind: 'expense', description: d, amount_cents: 1000, date: todayISO(), account_id: 'acc' });
+  await settle();
+  online = false;
+  for (const t of [...app.transactions]) {
+    await A.deleteTx(t); // offline
+    const { id, ...data } = t;
+    srv.put('transaction', id, { ...data, amount_cents: 5000 }); // o outro aparelho editou
+  }
+  online = true;
+  await settle();
+  assert.deepEqual(plain(app.transactions).map((t) => t.amount_cents), [5000, 5000], 'os dois voltaram, com a edição do outro aparelho');
+  assert.deepEqual(app.rejected.map((r) => [r.action, r.conflict]), [['delete', true], ['delete', true]]);
+  const [keep, drop] = app.rejected.map((r) => r.id);
+  await A.dismissRejected(0); // "Deixar como está"
+  await A.keepMine(0); // "Excluir"
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(srv.live('transaction').map((t) => t.id), [keep]);
+  assert.deepEqual(app.transactions.map((t) => t.id), [keep]);
+  assert.equal(srv.rows.get('transaction/' + drop).deleted, true);
 });
 
 test('endRecurrence: saem só as pendentes de hoje em diante; atrasadas e efetivadas ficam; grava end_date e nada mais é gerado', async () => {
