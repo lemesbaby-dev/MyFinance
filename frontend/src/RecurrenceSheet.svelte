@@ -132,7 +132,7 @@
     <Select label="Conta" bind:value={accountId} options={accOpts} />
     <Select label="Categoria" bind:value={categoryId} options={catOpts} />
     {#if row.pending.length}
-      <DatePicker label="Mudar a partir de" bind:value={from} help="Mudam os lançamentos pendentes dessa data em diante. Os anteriores e os já efetivados não mudam." />
+      <DatePicker label="Mudar a partir de" bind:value={from} help="Mudam os lançamentos pendentes dessa data em diante. Os anteriores e os já efetivados não mudam." error={err('from')} />
     {:else}
       <p class="note">Não há lançamentos pendentes agora: a mudança vale para os próximos que forem criados.</p>
     {/if}
