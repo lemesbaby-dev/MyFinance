@@ -15,10 +15,12 @@ const emit = (s) => listeners.forEach((fn) => fn(s));
 let offline = false;
 
 export async function status(extra = {}) {
+  const rejected = await db.getMeta('rejected', []);
   return {
     offline,
     pending: await db.pending(),
-    rejected: (await db.getMeta('rejected', [])).length,
+    rejected: rejected.length,
+    conflicts: rejected.filter((r) => r.conflict).length, // desses, quantos são "mudou em outro aparelho" (entram nos saldos)
     online: typeof navigator === 'undefined' ? true : navigator.onLine,
     ...extra,
   };
@@ -38,16 +40,26 @@ const take = (ops) => {
   return out;
 };
 
+// Servidor anterior à issue #26 (rollback): recusa o campo `base_rev`. Descoberto pelo 400 que cita o campo; vale até
+// o fim deste envio (o próximo tenta de novo com o campo: custa um 400 a mais enquanto o servidor for o antigo).
+let legacy = false;
+
 // Envia o lote; se o servidor responder 400/413, divide ao meio e tenta de novo (até 1 op).
 // Uma op que sozinha continua dando 400/413 vira "rejected" local, para não travar a fila.
 async function send(ops, g, cursor) {
   try {
-    // seq, create e auto são marcas locais; o cursor prova ao servidor que esta cópia viu todas as exclusões já descartadas
-    const { results } = await api.push(ops.map(({ seq, create, auto, ...op }) => op), cursor);
+    // seq, create e auto são marcas locais; o cursor prova ao servidor que esta cópia viu todas as exclusões já descartadas.
+    // base_rev: o rev do documento em que a operação se baseou (ver db.js); sem base conhecida vai sem o campo.
+    const wire = ({ seq, create, auto, base, base_rev, ...op }) => (legacy || base_rev === undefined ? op : { ...op, base_rev });
+    const { results } = await api.push(ops.map(wire), cursor);
     changed(g);
     return results;
   } catch (e) {
     if (!(e instanceof ApiError) || (e.status !== 400 && e.status !== 413)) throw e;
+    if (!legacy && e.status === 400 && /base_rev/.test(e.message)) {
+      legacy = true; // o mesmo lote, sem o campo: a fila não vira "recusado" por causa de um rollback do servidor
+      return send(ops, g, cursor);
+    }
     if (ops.length === 1) return [{ op_id: ops[0].op_id, status: 'rejected', error: e.message }];
     const mid = ops.length >> 1;
     const first = await send(ops.slice(0, mid), g, cursor);
@@ -57,36 +69,79 @@ async function send(ops, g, cursor) {
 
 const labelOf = (op) => op.data?.name ?? op.data?.description ?? '';
 
+// Conflito falso de repetição (B1 do review do PR #38): a versão do servidor só difere da BASE em que o usuário editou
+// em `generated_until`, ou seja, ninguém mexeu na repetição; outro aparelho só a estendeu (e regravou a regra). Decidido
+// aqui e não no servidor: ele não guarda a versão anterior do documento, então só quem editou sabe qual era a base;
+// mandá-la no push seria campo novo no protocolo (o servidor anterior recusa campo desconhecido).
+const onlyExtended = (base, now) => [...new Set([...Object.keys(base), ...Object.keys(now)])].every((k) => k === 'generated_until' || (base[k] ?? null) === (now[k] ?? null));
+
 async function push(g) {
   // Lido uma vez por envio: uma recusa zera o cursor GRAVADO (para o pull reler tudo), mas a cópia local continua
   // tão em dia quanto estava. Mandar esse 0 no lote seguinte faria o servidor recusá-lo como cópia velha demais.
   const cursor = await db.getMeta('cursor', 0);
+  legacy = false;
   for (;;) {
     const ops = take(await db.nextOps(BATCH));
     if (!ops.length) return;
     const results = await send(ops, g, cursor);
     const byId = new Map(results.map((r) => [r.op_id, r]));
-    const done = [], drop = [], rejected = [];
+    const done = [], drop = [], rejected = [], acked = [], stale = [];
+    let keep = []; // edições de repetição em conflito falso: ficam na fila e vão de novo, uma vez (ver db.settle)
+    const kept = (k) => keep.some((x) => x.kind + '/' + x.id === k);
     let reset = false;
     for (const op of ops) {
       const r = byId.get(op.op_id);
       if (!r) continue; // sem resposta: continua na fila
-      if (r.status !== 'ok' && r.status !== 'dup') reset = true;
+      const ref = { kind: op.kind, id: op.id };
+      const key = op.kind + '/' + op.id;
+      // As operações seguintes da mesma repetição neste lote partiram da mesma versão e voltam `stale` junto: seguem com ela.
+      if (r.status === 'stale' && op.action === 'upsert' && (kept(key) || (!op.auto && op.kind === 'recurrence' && op.base?.data && onlyExtended(op.base.data, r.data)))) {
+        keep.push({ ...ref, seq: op.seq, rev: r.rev, data: r.data });
+        continue;
+      }
+      // …a não ser que uma delas tenha entrado (deixou o documento igual ao do servidor): é a última palavra do usuário,
+      // e reenviar as anteriores passaria por cima dela.
+      if (kept(key) && (r.status === 'ok' || (r.status === 'dup' && r.rev !== undefined))) {
+        done.push(...keep.filter((x) => x.kind + '/' + x.id === key).map((x) => x.seq));
+        keep = keep.filter((x) => x.kind + '/' + x.id !== key);
+      }
+      // Lançamento novo recusado como duplicado ou "além do fim" de uma repetição cuja edição ainda vai ser reenviada
+      // (ex.: a data final foi adiada, mas o servidor ainda tem a antiga): vai de novo depois dela, uma vez.
+      if (r.status === 'conflict' && kept('recurrence/' + op.data?.recurrence_id)) continue;
+      // aplicada: a cópia local e as próximas operações do documento passam a partir do rev que ela deixou.
+      // dup sem rev = outro aparelho mexeu depois: as próximas mantêm a base antiga (e o servidor acusa o conflito).
+      if (r.status === 'ok' || (r.status === 'dup' && r.rev !== undefined)) acked.push({ ...ref, seq: op.seq, rev: r.rev });
+      // stale (issue #26): o documento mudou em outro aparelho depois da versão em que esta operação se baseou. O servidor
+      // não aplicou e mandou a versão atual: ela vira a cópia local, e a versão deste aparelho fica guardada no aviso para
+      // o usuário escolher (Mais › Recusados). Gravação automática (extensão das recorrências) é só descartada: o app refaz.
+      if (r.status === 'stale') {
+        stale.push({ ...ref, rev: r.rev, data: r.data });
+        if (!op.auto) rejected.push(op.action === 'delete'
+          ? { ...ref, action: 'delete', label: r.data?.name ?? r.data?.description ?? '', conflict: true, error: 'mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído' }
+          : { ...ref, action: 'upsert', label: labelOf(op), conflict: true, data: op.data, ...(op.base?.multi && { partial: true }), error: 'mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá' });
+      } else if (r.status !== 'ok' && r.status !== 'dup') reset = true;
       if (r.status === 'conflict') drop.push([op.kind, op.id]); // outro aparelho já gerou este item
       // gone = excluído em outro aparelho (o pull traz o tombstone): também fica visível para o usuário
       if (r.status === 'gone') rejected.push({ kind: op.kind, id: op.id, action: op.action, label: labelOf(op), error: 'foi excluído em outro aparelho' });
       if (r.status === 'rejected') rejected.push({ kind: op.kind, id: op.id, action: op.action, label: labelOf(op), error: r.error });
       done.push(op.seq);
     }
-    if (!done.length) throw new Error('servidor não respondeu às operações');
+    if (!done.length && !keep.length) throw new Error('servidor não respondeu às operações');
+    // Repetição que vai ser reenviada: a cópia local continua sendo a do usuário, e o que este lote tenha registrado
+    // dela (extensão automática descartada, aviso de uma edição anterior) deixa de valer.
+    const mine = (x) => !kept(x.kind + '/' + x.id);
     // o pull pulou itens que estavam na fila: refaz a leitura completa (idempotente, dados pequenos)
-    await db.settle({ ack: done, rejected, drop, resetCursor: reset }, g);
+    await db.settle({ ack: done, rejected: rejected.filter((x) => !x.conflict || mine(x)), drop, resetCursor: reset, acked, stale: stale.filter(mine), keep }, g);
   }
 }
 
 // Devolve true se o servidor estava ATRÁS do app (backup restaurado): tudo local foi reenfileirado.
 async function pull(g) {
   let since = await db.getMeta('cursor', 0);
+  let known = since; // o cursor gravado: é ele que denuncia servidor restaurado, mesmo quando a leitura recomeça do zero
+  // Cópia local gravada pela versão anterior do app não tem o `rev` de cada documento (a base do `base_rev`, issue #26):
+  // relê tudo uma vez para carimbar. Se o servidor já limpou tombstones a releitura vira o 409 de sempre (troca a cópia).
+  if (!(await db.getMeta('revs', false))) since = 0;
   let restored = false;
   let full = null; // ressincronização completa: junta as páginas e troca a cópia local de uma vez só
   for (;;) {
@@ -102,17 +157,18 @@ async function pull(g) {
     }
     const { changes, cursor, more, rev } = page;
     changed(g);
-    if (!restored && rev !== undefined && since > rev) {
+    if (!restored && rev !== undefined && known > rev) {
       await db.requeueAll();
       await db.setMeta('cursor', 0);
-      since = 0;
+      since = known = 0;
       restored = true;
       continue;
     }
+    known = 0; // só a 1ª página compara: as seguintes já gravaram cursor menor
     if (full) {
       for (const c of changes) full.push(c);
       if (!more) await db.replaceAll(full, cursor, g);
-    } else await db.applyChanges(changes, cursor, g);
+    } else await db.applyChanges(changes, cursor, g, !more);
     since = cursor;
     if (!more) return restored;
   }

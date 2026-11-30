@@ -136,3 +136,52 @@ Ordem recomendada:
    antigo. Neles a sincronização para (envio e recebimento) com "Atualize o app: feche e abra de novo."; a fila fica intacta
    e fechar e abrir o app com rede já traz a versão nova, que refaz a cópia local sozinha.
 4. **Rollback**: não há (ver acima).
+
+## 9. Release do conflito por `base_rev` (issue #26)
+
+Sem migração de schema e sem variável nova. Front e servidor sobem na mesma imagem (seção 2): não há ordem entre eles.
+O protocolo é aditivo: o app novo manda `base_rev` por operação e o servidor responde `stale` quando o documento mudou
+depois disso; quem não manda `base_rev` (app antigo em cache) segue exatamente como antes.
+
+O que esperar depois de subir:
+
+- Em cada aparelho, a 1ª sincronização com o app novo **relê tudo uma vez** (`since=0`) para gravar o `rev` de cada
+  documento na cópia local. É um pull maior, uma vez só. Usuário que já teve limpeza de tombstones (`gc_rev > 0`) recebe
+  nessa releitura o 409 de sempre e o app troca a cópia local sozinho (a fila pendente é mantida).
+- Até essa releitura terminar, o que for editado sobe sem `base_rev` (último documento vence, como antes).
+- Conflito aparece para a pessoa em *Mais › Mudou em outro aparelho*, com os valores das duas versões e
+  "Usar a minha" / "Deixar como está". O aviso só sai por um desses botões. "Deixar como está" nunca grava nada: se a
+  mudança tinha ficado pela metade (aviso de repetição), a pessoa a refaz depois, e o texto do aviso diz isso.
+- As repetições deixam de ser regravadas todo dia: a regra só sobe de `rev` quando nasce ocorrência nova.
+
+Verificação além da seção 3, em dois aparelhos (ou duas abas anônimas) da mesma conta:
+
+1. **Conflito de verdade**: deixe um offline, edite o mesmo lançamento nos dois, sincronize primeiro o que ficou online
+   e depois o outro: o segundo mostra o aviso em Mais, com os dois valores, e o lançamento fica com a versão do primeiro
+   até a pessoa escolher.
+2. **Repetição estendida no outro aparelho não é conflito** (B1 do review do PR #38): com uma repetição mensal criada,
+   deixe o aparelho A offline e nele edite a repetição (mude o valor de "todas", ou "esta e as próximas", ou "Encerrar
+   repetição"). No aparelho B, abra o app num dia em que nasça a ocorrência seguinte (o dia do mês da repetição, ou
+   depois dele, se o B não abriu desde o mês anterior; para forçar no mesmo dia, adiante a data do B em um mês). Volte a
+   rede do A: **nenhum aviso** em Mais, a mudança vale inteira (a regra e todas as pendentes) e, depois de sincronizar os
+   dois de novo, a ocorrência que o B gerou está com o valor novo (ou saiu, se a repetição foi encerrada ou dividida),
+   sem data em dobro. Se o A **abriu o app sem rede antes de editar** (ele mesmo gera a ocorrência nova, e o B gera a
+   mesma data), só vale quando o B abre o app em **dia posterior** ao do A. Com os dois no **mesmo dia** ainda sobra uma
+   ocorrência errada por data que colidiu (valor antigo, data em dobro ou pendente depois do fim), como antes desta
+   release: ver issue #39. Conferido com o app real nos dois lados contra o servidor real em teste automatizado
+   temporário; não foi conferido em dois aparelhos de verdade.
+3. **"Deixar como está" não grava nada**: com o A offline, mude o valor de "todas" numa repetição com data final; no B,
+   adie essa data final. Volte a rede do A: aviso em Mais, com "Valor" e "Data final". Toque em "Deixar como está": a
+   data final e os lançamentos do B continuam lá, nos dois aparelhos, e "Tudo sincronizado" aparece sem nada por enviar.
+
+**Rollback e nova subida**: enquanto o servidor antigo estiver no ar, o app antigo em cache regrava os documentos que
+tocar **sem** `rev` na cópia local, e a marca de "cópia já carimbada" (`meta.revs`) continua ligada. Depois de subir a
+versão nova outra vez, esses documentos sobem **sem `base_rev`** (último documento vence, sem aviso) até mudarem no
+servidor e voltarem pelo pull com o `rev`. A direção é a segura (nada vira recusado, nada some além do que já sumia
+antes da #26), mas a detecção fica desligada para eles em silêncio. Sobram entradas órfãs em `meta.bases`,
+`meta.basedocs` e `meta.merged` do IndexedDB (o app antigo não as limpa); são inofensivas (`seq` não é reutilizado).
+
+**Rollback: só código (seção 5), sem restaurar backup.** O app novo que ficar em cache recebe 400 no primeiro lote
+(o servidor antigo recusa o campo `base_rev`), reenvia o mesmo lote sem o campo e segue; nada vira "recusado". A fila
+gravada pelo app novo não leva campo novo (as bases ficam em `meta.bases` do IndexedDB), então o app antigo também a
+envia. Avisos de conflito já gravados aparecem no app antigo como recusados comuns: "Descartar" relê o item do servidor.

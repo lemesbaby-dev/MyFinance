@@ -423,7 +423,7 @@ test('extendRecurrences não regrava regra recusada (senão o push a recriaria t
 // `staleRule`/`pastEnd` em backend/internal/store/sync.go, testada em backend/internal/api/stale_test.go; ao mudar a
 // regra lá, mude aqui também (os testes daqui provam o comportamento do app, não o do servidor).
 function fakeServer(protect) {
-  const s = { rev: 0, gcRev: 0, rows: new Map(), ops: [] }; // gcRev: marco do GC (cursor menor que ele recebe 409 resync)
+  const s = { rev: 0, gcRev: 0, rows: new Map(), ops: [], seen: new Set() }; // gcRev: marco do GC (cursor menor que ele recebe 409 resync)
   const resync = { http: 409, error: 'aparelho muito tempo sem sincronizar', resync: true };
   const row = (kind, id) => s.rows.get(kind + '/' + id);
   s.put = (kind, id, data) => s.rows.set(kind + '/' + id, { kind, id, rev: ++s.rev, deleted: false, data });
@@ -438,18 +438,36 @@ function fakeServer(protect) {
       return { changes, cursor: changes.at(-1)?.rev ?? since, more: false, rev: s.rev };
     }
     const { ops, cursor = 0 } = JSON.parse(init.body);
+    // servidor antigo (sem `protect`) é também anterior à issue #26: recusa o campo `base_rev`, como qualquer desconhecido
+    if (!protect && ops.some((o) => 'base_rev' in o)) return { http: 400, error: 'JSON inválido: json: unknown field "base_rev"' };
     if (cursor < s.gcRev) return resync;
     const verdict = new Map(); // decidido no 1º contato do lote com a regra: o próprio lote não a "atualiza"
     const stale = (id, rev) => protect && (verdict.has(id) ? verdict : verdict.set(id, rev > cursor)).get(id);
     const min = (a, b) => (a && b ? (a < b ? a : b) : a ?? b);
-    return { results: ops.map((op) => {
+    const own = new Map(); // issue #26: rev que este lote deixou em cada documento (base das operações seguintes dele)
+    const one = (op) => {
       s.ops.push(op);
-      const res = (status) => ({ op_id: op.op_id, status });
+      const k = op.kind + '/' + op.id;
+      const res = (status, rev) => (rev !== undefined && own.set(k, rev), { op_id: op.op_id, status, ...(protect && rev !== undefined && { rev }) });
       const old = row(op.kind, op.id);
-      if (op.action === 'delete') return (old && !old.deleted && s.del(op.kind, op.id), res('ok'));
+      if (op.base_rev < 0) return { ...res('rejected'), error: 'base_rev inválido' };
+      // reenvio (op_id já aplicado): nada é gravado; devolve o rev só se o documento ainda é o que a operação deixou
+      if (s.seen.has(op.op_id)) return res('dup', old && (op.action === 'delete' ? old.deleted : !old.deleted && JSON.stringify(old.data) === JSON.stringify(op.data)) ? old.rev : undefined);
+      // issue #26 (`apply` em store/sync.go): operação com `base_rev` anterior ao rev do documento não é aplicada (`stale`)
+      const base = own.has(k) && op.base_rev !== undefined ? own.get(k) : op.base_rev;
+      const behind = base !== undefined && old && !old.deleted && base < old.rev;
+      const conflict = () => ({ ...res('stale'), rev: old.rev, data: old.data });
+      if (op.action === 'delete') {
+        if (!old || old.deleted) return res('ok');
+        return behind ? conflict() : (s.del(op.kind, op.id), res('ok', s.rev));
+      }
       if (old?.deleted) return res('gone');
       let data = op.data;
-      if (op.kind === 'recurrence' && stale(op.id, old?.rev ?? 0) && old) {
+      if (base !== undefined && old) {
+        if (JSON.stringify(old.data) === JSON.stringify(data)) return res('ok', old.rev);
+        if (behind) return conflict();
+      }
+      if (op.kind === 'recurrence' && stale(op.id, old?.rev ?? 0) && old && base === undefined) {
         const c = old.data;
         data = { ...data, end_date: min(c.end_date, data.end_date), active: c.active && data.active,
           generated_until: [c.generated_until ?? '', data.generated_until ?? ''].sort()[1] || null };
@@ -462,7 +480,13 @@ function fakeServer(protect) {
         if (s.live('transaction').some((t) => t.recurrence_id === data.recurrence_id && t.date === data.date)) return res('conflict');
       }
       s.put(op.kind, op.id, data);
-      return res('ok');
+      return res('ok', s.rev);
+    };
+    // só `ok` entra em sync_ops, como no servidor real
+    return { results: ops.map((op) => {
+      const out = one(op);
+      if (out.status === 'ok') s.seen.add(op.op_id);
+      return out;
     }) };
   };
   return s;
@@ -559,7 +583,8 @@ async function offlineThenSync(ending, { ruleFirst = false, gc = false } = {}) {
     const r1 = await db.get('recurrence', 'r1');
     const m = materialize(r1, horizon(todayISO()), uuidv7);
     const { id, ...data } = r1;
-    await db.saveMany([{ kind: 'recurrence', id, data: { ...data, generated_until: m.generated_until } }, ...m.txs.map((t) => ({ kind: 'transaction', id: t.id, data: t.data }))]);
+    // com a marca `auto`, como a extensão de verdade grava: sem ela seria edição do usuário e, desde a #26, viraria aviso de conflito
+    await db.saveMany([{ kind: 'recurrence', id, data: { ...data, generated_until: m.generated_until } }, ...m.txs.map((t) => ({ kind: 'transaction', id: t.id, data: t.data }))].map((i) => ({ ...i, auto: true })));
   }
   await A.init({ id: 'u1', email: 'a@x.com' });
   await settle(); // offline: o app abre e estende com a cópia que tem
@@ -699,6 +724,85 @@ test('#29 um aparelho só: criar, encerrar e reabrir a regra seguem valendo com 
   assert.deepEqual(plain(app.rejected), []);
   assert.deepEqual(plain(app.transactions), srv.live('transaction'));
   noDuplicates();
+});
+
+// ---------- issue #26: conflito por base_rev, visto pelo app ----------
+
+// B (este app) parou há 2 meses sem ninguém ter encerrado nada; A, no servidor, muda `over` na regra r1. B abre SEM rede.
+async function ruleEditedElsewhere(over) {
+  const was = await twoDevices(true, 'none');
+  const { id, ...r1 } = was.recs[0];
+  srv.put('recurrence', 'r1', { ...r1, ...over });
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle(); // offline: o app estende com a cópia que tem
+  assert.ok(occ('r1').some((t) => t.date > was.genOld), 'offline o app segue estendendo');
+  return was;
+}
+
+test('#26 repetição editada num aparelho e estendida automaticamente em outro: a edição fica, sem aviso e sem duplicar', async () => {
+  await ruleEditedElsewhere({ description: 'Aluguel novo', amount_cents: 20000 });
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), [], 'extensão automática não vira aviso');
+  const r1 = srv.live('recurrence')[0];
+  assert.deepEqual([r1.description, r1.amount_cents], ['Aluguel novo', 20000], 'a extensão da cópia antiga não sobrescreveu a regra');
+  assert.equal(r1.generated_until, horizon(todayISO()), 'e a extensão foi refeita sobre a regra atual');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  noDuplicates();
+  const n = srv.ops.length;
+  await settle();
+  assert.equal(srv.ops.length, n, 'sem laço: nada é reenviado depois');
+});
+
+test('#26 repetição editada nos dois aparelhos: aviso com as duas saídas; não sai dos saldos nem para de estender', async () => {
+  const was = await ruleEditedElsewhere({ description: 'de A' });
+  const { id, ...mine } = rule('r1');
+  await sync.save('recurrence', 'r1', { ...mine, amount_cents: 777 }); // o usuário edita a regra em B, offline
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual([srv.live('recurrence')[0].description, srv.live('recurrence')[0].amount_cents], ['de A', was.recs[0].amount_cents], 'a edição de A não foi sobrescrita');
+  assert.deepEqual(app.rejected.map((r) => [r.kind, r.id, r.action, r.conflict, r.data.amount_cents]), [['recurrence', 'r1', 'upsert', true, 777]]);
+  assert.equal(app.rejectedIds.size, 0, 'conflito não tira o item dos saldos: a cópia local é a do servidor');
+  assert.equal(app.status.rejected, 1, 'mas conta no aviso da barra de status');
+  assert.deepEqual([rule('r1').description, rule('r1').generated_until], ['de A', horizon(todayISO())], 'e a repetição segue sendo estendida');
+
+  await A.keepMine(0); // "Usar a minha"
+  assert.deepEqual(plain(app.rejected), []);
+  await settle();
+  assert.deepEqual([srv.live('recurrence')[0].description, srv.live('recurrence')[0].amount_cents], ['Aluguel', 777], 'vale a versão deste aparelho, inteira');
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+});
+
+test('#26 lançamento: excluir aqui × editar lá volta para a lista; "Excluir" (usar a minha) exclui de vez; "Deixar como está" mantém', async () => {
+  srv = fakeServer(true);
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  for (const d of ['um', 'dois']) await A.saveTx(null, { kind: 'expense', description: d, amount_cents: 1000, date: todayISO(), account_id: 'acc' });
+  await settle();
+  online = false;
+  for (const t of [...app.transactions]) {
+    await A.deleteTx(t); // offline
+    const { id, ...data } = t;
+    srv.put('transaction', id, { ...data, amount_cents: 5000 }); // o outro aparelho editou
+  }
+  online = true;
+  await settle();
+  assert.deepEqual(plain(app.transactions).map((t) => t.amount_cents), [5000, 5000], 'os dois voltaram, com a edição do outro aparelho');
+  assert.deepEqual(app.rejected.map((r) => [r.action, r.conflict]), [['delete', true], ['delete', true]]);
+  const [keep, drop] = app.rejected.map((r) => r.id);
+  await A.dismissRejected(0); // "Deixar como está"
+  await A.keepMine(0); // "Excluir"
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(srv.live('transaction').map((t) => t.id), [keep]);
+  assert.deepEqual(app.transactions.map((t) => t.id), [keep]);
+  assert.equal(srv.rows.get('transaction/' + drop).deleted, true);
 });
 
 test('endRecurrence: saem só as pendentes de hoje em diante; atrasadas e efetivadas ficam; grava end_date e nada mais é gerado', async () => {
@@ -1452,4 +1556,533 @@ test('#30 "esta e as próximas" numa ocorrência movida para depois da data fina
   await A.editRecurring(tx(s.id, '2027-01-05'), 'following', { amount_cents: 20000 });
   assert.equal(rule(s.id).end_date, '2027-01-04', 'véspera quando ela vem antes');
   await assertServerAccepts();
+});
+
+// ---------- B1 do review do PR #38: a extensão automática de outro aparelho não pode virar conflito na repetição ----------
+
+const at = (t, y, m, d) => t.mock.timers.setTime(+new Date(y, m - 1, d, 12));
+// O outro aparelho (B) abre o app em `today` com o que o servidor tem e estende as repetições ativas como o app faz
+// (só regrava a regra quando gera ocorrência). Devolve as datas que gerou.
+function otherOpens(today) {
+  const made = [];
+  for (const r of srv.live('recurrence')) {
+    const m = materialize(r, horizon(today), uuidv7);
+    if (!m.txs.length) continue;
+    m.txs.forEach((x) => (srv.put('transaction', x.id, x.data), made.push(x.data.date)));
+    const { id, ...data } = r;
+    srv.put('recurrence', id, { ...data, generated_until: m.generated_until });
+  }
+  return made;
+}
+// A (este app), em 27/11/2026, com uma mensal do dia 5 em dia com o servidor (05/08/2026..05/11/2027); fica sem rede.
+async function deviceA(t, over = {}) {
+  clock(t);
+  srv = fakeServer(true);
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  await A.createRecurrence({ ...RULE, start_date: '2026-08-05', amount_cents: 100000, ...over });
+  await settle();
+  online = false;
+  return app.recurrences[0].id;
+}
+// B abre o app dias depois (o horizonte dele alcança 05/12/2027: gera e regrava a regra) e A volta a ter rede no dia seguinte.
+async function back(t) {
+  assert.deepEqual(otherOpens('2026-12-06'), ['2027-12-05'], 'B gerou a ocorrência nova e subiu o rev da regra');
+  at(t, 2026, 12, 7);
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+}
+// Dois meses depois os dois aparelhos abrem o app.
+async function twoMonthsLater(t) {
+  at(t, 2027, 2, 7);
+  await settle();
+  otherOpens('2027-02-08');
+  at(t, 2027, 2, 9);
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'), 'a cópia local ficou igual ao servidor');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+}
+const srvRule = (id) => srv.live('recurrence').find((r) => r.id === id);
+const srvPending = (id) => srv.live('transaction').filter((x) => x.recurrence_id === id && x.status === 'pending').sort(byDate);
+const mensal = (from, to) => occurrences({ frequency: 'monthly', interval_n: 1, start_date: '2026-08-05', end_date: null }, from, to);
+
+test('#38 B1(a) abrir o app em outro dia sem ocorrência nova não regrava a repetição', async (t) => {
+  const id = await deviceA(t);
+  online = true;
+  const rev = () => srv.rows.get('recurrence/' + id).rev;
+  const r0 = rev();
+  at(t, 2026, 11, 30);
+  await settle();
+  assert.equal(rev(), r0, 'nada nasceu: a regra não sobe de rev');
+  assert.equal(srvRule(id).generated_until, '2027-11-27');
+  at(t, 2026, 12, 6); // o horizonte alcança 05/12/2027
+  await settle();
+  assert.ok(rev() > r0);
+  assert.deepEqual([srvRule(id).generated_until, srvPending(id).at(-1).date], ['2027-12-06', '2027-12-05']);
+  const r1 = rev();
+  at(t, 2026, 12, 20);
+  await settle();
+  assert.equal(rev(), r1);
+  at(t, 2027, 1, 6);
+  await settle();
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2028-01-06'), 'uma por mês, sem buraco nem repetida');
+  noDuplicates();
+});
+
+test('#38 B1(a) repetição com data final: o horizonte passa dela uma vez (a tela mostra "encerrada") e a regra não é mais regravada', async (t) => {
+  const id = await deviceA(t, { end_date: '2027-12-01' });
+  online = true;
+  assert.equal(srvRule(id).generated_until, '2027-11-27');
+  at(t, 2026, 12, 6);
+  await settle();
+  assert.ok(srvRule(id).generated_until >= '2027-12-01', 'gerou tudo até a data final');
+  const r1 = srv.rows.get('recurrence/' + id).rev;
+  at(t, 2026, 12, 20);
+  await settle();
+  assert.equal(srv.rows.get('recurrence/' + id).rev, r1);
+  assert.equal(srvPending(id).at(-1).date, '2027-11-05');
+});
+
+test('#38 B1 editar "todas" offline e o outro aparelho abre dias depois: sem aviso, a mudança vale inteira', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  await A.editRecurring(tx(id, '2027-06-05'), 'one', { amount_cents: 99900 }); // depois, um mês com valor próprio
+  await back(t);
+  assert.equal(srvPending(id).find((x) => x.date === '2027-06-05').amount_cents, 99900, 'o que este aparelho já conhecia não é tocado de novo');
+  await A.editRecurring(tx(id, '2027-06-05'), 'one', { amount_cents: 120000 });
+  await settle();
+  assert.deepEqual(plain(app.rejected), [], 'ninguém mexeu na repetição: não há o que avisar');
+  assert.deepEqual([srvRule(id).amount_cents, srvRule(id).active, srvRule(id).end_date], [120000, true, null]);
+  assert.ok(srvRule(id).generated_until >= '2027-12-06', 'o generated_until do outro aparelho não recua');
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-12-05'));
+  assert.deepEqual([...new Set(srvPending(id).map((x) => x.amount_cents))], [120000], 'inclusive a ocorrência que o outro aparelho gerou');
+  await twoMonthsLater(t);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2028-02-05'));
+  assert.deepEqual([...new Set(srvPending(id).map((x) => x.amount_cents))], [120000]);
+  assert.equal(srv.live('recurrence').length, 1);
+});
+
+test('#38 B1 "esta e as próximas" offline e o outro aparelho abre dias depois: a antiga ganha a data final e nada duplica', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'following', { amount_cents: 150000 });
+  await back(t);
+  assert.deepEqual(plain(app.rejected), []);
+  const nova = srv.live('recurrence').find((r) => r.id !== id);
+  assert.deepEqual([srvRule(id).end_date, srvRule(id).amount_cents, nova.end_date, nova.amount_cents], ['2027-03-04', 100000, null, 150000]);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-02-05'), 'nada da antiga depois da data final');
+  assert.deepEqual(srvPending(nova.id).map((x) => x.date), mensal('2027-03-05', '2027-12-05'));
+  await twoMonthsLater(t);
+  assert.equal(srv.live('recurrence').length, 2);
+  assert.equal(srvRule(id).end_date, '2027-03-04', 'a antiga não reabre');
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-02-05'));
+  assert.deepEqual(srvPending(nova.id).map((x) => x.date), mensal('2027-03-05', '2028-02-05'));
+  assert.deepEqual([...new Set(srvPending(nova.id).map((x) => x.amount_cents))], [150000]);
+});
+
+test('#38 B1 "encerrar repetição" offline e o outro aparelho abre dias depois: a regra é desativada e nada mais nasce', async (t) => {
+  const id = await deviceA(t);
+  await A.endRecurrence(id);
+  await back(t);
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual([srvRule(id).active, srvRule(id).end_date], [false, '2026-11-26']);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2026-11-26'), 'só as atrasadas ficam');
+  await twoMonthsLater(t);
+  assert.deepEqual([srvRule(id).active, srvRule(id).end_date], [false, '2026-11-26'], 'não reabre');
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2026-11-26'));
+});
+
+// O outro aparelho mudou de verdade a repetição (não só estendeu).
+async function trueConflict(t, edit) {
+  const id = await deviceA(t);
+  const { id: _, ...r } = srvRule(id);
+  srv.put('recurrence', id, { ...r, description: 'Aluguel (B)' });
+  await edit(id);
+  at(t, 2026, 12, 7);
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(app.rejected.map((x) => [x.kind, x.id, x.action, x.conflict, x.partial]), [['recurrence', id, 'upsert', true, true]], 'um aviso, dizendo que a ação gravou outros documentos');
+  return id;
+}
+
+test('#38 B1 conflito verdadeiro na repetição (o outro aparelho mudou a descrição) continua virando aviso', async (t) => {
+  const id = await trueConflict(t, (rid) => A.editRecurring(tx(rid, '2027-03-05'), 'all', { amount_cents: 120000 }));
+  assert.deepEqual([srvRule(id).amount_cents, srvRule(id).description], [100000, 'Aluguel (B)'], 'a regra de lá não foi sobrescrita');
+  assert.equal(app.rejected[0].data.amount_cents, 120000, 'a versão deste aparelho fica guardada');
+  const n = srv.ops.length;
+  await settle();
+  assert.equal(srv.ops.length, n, 'sem laço');
+});
+
+// N1 do re-review do PR #38: "Deixar como está" nunca grava nada. A mudança que ficou pela metade é refeita pelo usuário.
+for (const [nome, fim] of [['adiou a data final', '2027-12-12'], ['tirou a data final', null]]) {
+  test(`#38 N1 mudar o valor offline e o outro aparelho ${nome}: "Deixar como está" não grava nada`, async (t) => {
+    const id = await deviceA(t, { end_date: '2027-06-12' });
+    await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+    // B muda a data final e gera os lançamentos que faltavam, como o app faz (schedulePlan)
+    const { id: _, ...r } = srvRule(id);
+    const m = materialize({ ...r, id, end_date: fim, generated_until: r.end_date }, horizon('2026-12-06'), uuidv7);
+    assert.deepEqual(m.txs.map((x) => x.data.date), mensal('2027-07-05', '2027-12-05'));
+    m.txs.forEach((x) => srv.put('transaction', x.id, x.data));
+    srv.put('recurrence', id, { ...r, end_date: fim, generated_until: m.generated_until });
+    at(t, 2026, 12, 7);
+    online = true;
+    await settle();
+    assert.deepEqual(app.rejected.map((x) => [x.kind, x.id, x.conflict, x.partial, x.data.end_date]), [['recurrence', id, true, true, '2027-06-12']]);
+    const was = { n: srv.ops.length, recs: srv.live('recurrence'), txs: srv.live('transaction') };
+    await A.dismissRejected(0); // "Deixar como está"
+    assert.equal(await db.pending(), 0, 'fila vazia: nada foi gravado');
+    await settle();
+    assert.deepEqual(plain(app.rejected), []);
+    assert.equal(srv.ops.length, was.n, 'nada foi enviado');
+    assert.deepEqual(srv.live('recurrence'), was.recs);
+    assert.deepEqual(srv.live('transaction'), was.txs);
+    assert.deepEqual([srvRule(id).end_date, srvRule(id).amount_cents, srvPending(id).at(-1).date], [fim, 100000, '2027-12-05'], 'a data final de lá e os lançamentos até dezembro ficam');
+    assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+    assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  });
+}
+
+test('#38 N1 conflito verdadeiro em "encerrar repetição": "Deixar como está" não grava nada; encerrar de novo vale, sem novo aviso', async (t) => {
+  const id = await trueConflict(t, (rid) => A.endRecurrence(rid));
+  const n = srv.ops.length;
+  await A.dismissRejected(0);
+  assert.equal(await db.pending(), 0);
+  await settle();
+  assert.equal(srv.ops.length, n, 'nada foi enviado');
+  assert.deepEqual([srvRule(id).active, srvRule(id).end_date, srvRule(id).description], [true, null, 'Aluguel (B)'], 'a repetição segue como ficou lá');
+  await A.endRecurrence(id); // agora o aparelho está em dia
+  await settle();
+  assert.deepEqual(plain(app.rejected), [], 'sem novo aviso');
+  assert.deepEqual([srvRule(id).active, srvRule(id).end_date, srvRule(id).description], [false, '2026-12-06', 'Aluguel (B)']);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2026-11-26'), 'só as atrasadas ficam');
+  await twoMonthsLater(t);
+  assert.deepEqual(srvRule(id).active, false, 'não reabre');
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2026-11-26'));
+});
+
+test('#38 N1 conflito verdadeiro em "esta e as próximas": "Deixar como está" não grava nada; pôr a data final de novo termina a mudança', async (t) => {
+  const id = await trueConflict(t, (rid) => A.editRecurring(tx(rid, '2027-03-05'), 'following', { amount_cents: 150000 }));
+  assert.equal(srvRule(id).end_date, null, 'a metade antiga ficou sem a data final: a ação está pela metade');
+  const n = srv.ops.length;
+  await A.dismissRejected(0);
+  assert.equal(await db.pending(), 0);
+  await settle();
+  assert.equal(srv.ops.length, n, 'nada foi enviado');
+  assert.deepEqual([srvRule(id).end_date, srvRule(id).description], [null, 'Aluguel (B)']);
+  await A.editRule(id, todayISO(), { end_date: '2027-03-04' });
+  await settle();
+  assert.deepEqual(plain(app.rejected), [], 'sem novo aviso');
+  assert.deepEqual([srvRule(id).end_date, srvRule(id).description, srvRule(id).amount_cents], ['2027-03-04', 'Aluguel (B)', 100000]);
+  await twoMonthsLater(t);
+  const nova = srv.live('recurrence').find((r) => r.id !== id);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-02-05'));
+  assert.deepEqual(srvPending(nova.id).map((x) => x.date), mensal('2027-03-05', '2028-02-05'));
+});
+
+test('#38 N1 conflito verdadeiro em "esta e as próximas": "Usar a minha" termina a mudança e tira o que nasceu além do fim', async (t) => {
+  const id = await trueConflict(t, (rid) => A.editRecurring(tx(rid, '2027-03-05'), 'following', { amount_cents: 150000 }));
+  otherOpens('2026-12-08'); // sem o aviso, a metade antiga segue sendo estendida (neste aparelho ou no outro)
+  await settle();
+  assert.equal(srvPending(id).at(-1).date, '2027-12-05');
+  await A.keepMine(0);
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual([srvRule(id).end_date, srvRule(id).description], ['2027-03-04', 'Aluguel'], 'a versão deste aparelho, inteira');
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-02-05'));
+  await twoMonthsLater(t);
+  const nova = srv.live('recurrence').find((r) => r.id !== id);
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2027-02-05'));
+  assert.deepEqual(srvPending(nova.id).map((x) => x.date), mensal('2027-03-05', '2028-02-05'));
+});
+
+test('#38 B1 a mescla automática acontece uma vez: se a regra muda de novo antes do reenvio, vira aviso', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  otherOpens('2026-12-06');
+  // entre a resposta `stale` e o reenvio, o outro aparelho muda a regra de verdade
+  const handle = srv.handle;
+  let done = false;
+  srv.handle = (url, init) => {
+    const out = handle(url, init);
+    if (!done && out.results?.some((r) => r.status === 'stale')) {
+      done = true;
+      const { id: _, ...r } = srvRule(id);
+      srv.put('recurrence', id, { ...r, description: 'Aluguel (B)' });
+    }
+    return out;
+  };
+  at(t, 2026, 12, 7);
+  online = true;
+  await settle();
+  assert.deepEqual(app.rejected.map((x) => [x.id, x.conflict]), [[id, true]]);
+  assert.deepEqual([srvRule(id).amount_cents, srvRule(id).description], [100000, 'Aluguel (B)']);
+  assert.equal(await db.pending(), 0);
+  // N5: a base ficou guardada (a 1ª resposta foi conflito falso), mas com aviso da regra o acerto pós-pull não mexe em nada
+  const twin = srv.live('transaction').find((x) => x.date === '2027-12-05');
+  const sent = srv.ops.length;
+  await settle();
+  assert.equal(srv.ops.length, sent);
+  assert.deepEqual(srv.live('transaction').find((x) => x.date === '2027-12-05'), twin);
+  assert.equal(twin.description, 'Aluguel');
+});
+
+test('#38 B1 sem laço: se a regra sobe de rev de novo antes do reenvio, mesmo só por outra extensão, vira aviso', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  otherOpens('2026-12-06');
+  const handle = srv.handle;
+  let n = 0;
+  srv.handle = (url, init) => {
+    const out = handle(url, init);
+    if (out.results?.some((r) => r.status === 'stale')) {
+      n++;
+      const { id: _, ...r } = srvRule(id);
+      srv.put('recurrence', id, { ...r, generated_until: addDays(r.generated_until, 1) }); // sobe o rev a cada tentativa
+    }
+    return out;
+  };
+  at(t, 2026, 12, 7);
+  online = true;
+  await sync.sync();
+  assert.equal(n, 2, 'a edição foi enviada duas vezes e parou');
+  assert.deepEqual((await db.getMeta('rejected', [])).map((x) => [x.id, x.conflict, x.partial]), [[id, true, true]]);
+  assert.equal(await db.pending(), 0);
+});
+
+test('#38 B1 tirar a data final offline e o outro aparelho estendeu: o lançamento além da data antiga não se perde', async (t) => {
+  const id = await deviceA(t, { end_date: '2027-12-20' });
+  assert.deepEqual(otherOpens('2026-12-06'), ['2027-12-05']);
+  at(t, 2027, 1, 6); // A segue sem rede um mês: abre o app (estende sozinho) e tira a data final
+  await settle();
+  await A.editRule(id, '2027-01-06', { end_date: null });
+  assert.equal(tx(id, '2028-01-05')?.status, 'pending', 'sem data final, nasce o de 05/01/2028');
+  at(t, 2027, 1, 7);
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), []);
+  assert.equal(srvRule(id).end_date, null);
+  // o servidor ainda tinha a data final quando o lançamento chegou (recusa como "além do fim"): vai de novo depois da regra
+  assert.deepEqual(srvPending(id).map((x) => x.date), mensal('2026-08-05', '2028-01-05'), 'uma por mês, inclusive 05/01/2028');
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  noDuplicates();
+});
+
+test('#38 B1 mudar o dia da repetição inteira offline e o outro aparelho estendeu: a ocorrência do dia antigo sai, sem buraco no dia novo', async (t) => {
+  const id = await deviceA(t);
+  await A.editRule(id, '2026-08-05', { start_date: '2026-08-10' });
+  assert.equal(app.recurrences.length, 1, 'sem nada para guardar, a própria regra muda de dia');
+  await back(t);
+  assert.deepEqual(plain(app.rejected), []);
+  const dia10 = (to) => occurrences({ frequency: 'monthly', interval_n: 1, start_date: '2026-08-10', end_date: null }, '2026-08-10', to);
+  assert.equal(srvRule(id).start_date, '2026-08-10');
+  assert.deepEqual(srvPending(id).map((x) => x.date), dia10('2027-12-07'), 'a de 05/12/2027, gerada lá no dia antigo, saiu');
+  await twoMonthsLater(t);
+  assert.deepEqual(srvPending(id).map((x) => x.date), dia10('2028-02-09'));
+});
+
+test('#38 I3 no app: com aviso de conflito pendente, salvar o item por outra tela mantém o aviso; "Usar a minha" só vale para conflito', async () => {
+  srv = fakeServer(true);
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  await A.saveTx('t1', { kind: 'expense', description: 'Mercado', amount_cents: 1000, date: todayISO(), account_id: 'acc' });
+  await settle();
+  online = false;
+  await A.saveTx('t1', { notes: 'daqui' });
+  const { id, ...there } = srv.live('transaction')[0];
+  srv.put('transaction', 't1', { ...there, amount_cents: 5000 });
+  online = true;
+  await settle();
+  assert.deepEqual(app.rejected.map((r) => [r.id, r.conflict]), [['t1', true]]);
+  assert.deepEqual([app.status.rejected, app.status.conflicts], [1, 1]);
+  await A.setPaid(app.transactions[0], true); // efetivar pela lista
+  await settle();
+  assert.equal(srv.live('transaction')[0].status, 'paid', 'a edição nova entrou');
+  assert.deepEqual(app.rejected.map((r) => [r.id, r.data.notes]), [['t1', 'daqui']], 'e o aviso segue lá, com a versão guardada');
+  await A.keepMine(0);
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual([srv.live('transaction')[0].notes, srv.live('transaction')[0].status, srv.live('transaction')[0].amount_cents], ['daqui', 'pending', 1000], '"Usar a minha" regrava o documento inteiro do aparelho');
+
+  // recusado comum (não é conflito): "Usar a minha" não faz nada
+  await db.settle({ ack: [], rejected: [{ kind: 'transaction', id: 't1', action: 'upsert', error: 'cota', data: { ...there, notes: 'x' } }] });
+  await A.reload();
+  await A.keepMine(0);
+  assert.equal(await db.pending(), 0);
+  assert.equal(app.rejected.length, 1);
+});
+
+test('#38 servidor falso como o real: reenvio com o mesmo op_id volta `dup` e não aplica de novo', async () => {
+  srv = fakeServer(true);
+  const post = (ops) => srv.handle('/api/sync', { method: 'POST', body: JSON.stringify({ ops, cursor: 0 }) }).results;
+  const op = { op_id: 'o1', kind: 'account', id: 'acc', action: 'upsert', data: { name: 'Conta' } };
+  assert.deepEqual(post([op]).map((r) => [r.status, r.rev]), [['ok', 1]]);
+  assert.deepEqual(post([op]).map((r) => [r.status, r.rev]), [['dup', 1]], 'ninguém mexeu depois: devolve o rev');
+  srv.put('account', 'acc', { name: 'de lá' });
+  assert.deepEqual(post([op]).map((r) => [r.status, r.rev]), [['dup', undefined]]);
+  assert.equal(srv.rev, 2);
+  assert.deepEqual(post([{ ...op, op_id: 'o2', base_rev: -1 }]).map((r) => r.status), ['rejected']);
+});
+
+// ---------- re-review do PR #38 ----------
+
+// uma sincronização só, esperando o que o onStatus dispara (acerto pós-pull e extensão)
+async function once() {
+  await sync.sync();
+  await new Promise((r) => realSetTimeout(r, 20));
+  await A.idle();
+}
+
+test('#38 N3 a exclusão feita pelo acerto pós-pull é automática: se o lançamento mudou lá antes de ela chegar, fica o de lá, sem aviso', async (t) => {
+  const id = await deviceA(t);
+  await A.endRecurrence(id);
+  assert.deepEqual(otherOpens('2026-12-06'), ['2027-12-05']);
+  at(t, 2026, 12, 7);
+  online = true;
+  await once(); // conflito falso resolvido; o acerto enfileira a exclusão da ocorrência que B gerou
+  online = false;
+  assert.deepEqual((await db.nextOps(10)).map((o) => [o.kind, o.action, o.auto]), [['transaction', 'delete', true]]);
+  const { id: tid, ...twin } = srv.live('transaction').find((x) => x.date === '2027-12-05');
+  srv.put('transaction', tid, { ...twin, status: 'paid', paid_at: '2026-12-07', notes: 'paguei adiantado' }); // B efetiva
+  online = true;
+  await settle();
+  assert.deepEqual(plain(app.rejected), [], 'o usuário não pediu essa exclusão: sem aviso');
+  assert.equal(srv.live('transaction').find((x) => x.id === tid).status, 'paid', 'a efetivada de lá fica');
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  assert.equal(await db.pending(), 0);
+});
+
+// N2: A abre o app SEM rede antes de agir. Ele mesmo estende a repetição (nascem aqui as datas que B também vai gerar,
+// com outro id). As gêmeas de B têm de receber a ação inteira, como qualquer ocorrência que B gerou depois.
+const RITMOS = { mensal: { start_date: '2026-08-05' }, diária: { frequency: 'daily', start_date: '2026-11-20' } };
+const datas = (r, from, to) => occurrences({ frequency: r.frequency ?? 'monthly', interval_n: 1, start_date: r.start_date, end_date: null }, from, to);
+async function extendedBefore(t, over, act) {
+  const id = await deviceA(t, over);
+  at(t, 2026, 12, 6);
+  await settle(); // sem rede: estende com a cópia que tem
+  assert.equal(tx(id, '2027-12-05')?.status, 'pending', 'A estendeu offline antes da ação');
+  await act(id);
+  assert.ok(otherOpens('2026-12-08').includes('2027-12-05'), 'B gerou a mesma data, com outro id');
+  at(t, 2026, 12, 9);
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), []);
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'), 'a cópia local ficou igual ao servidor');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+  return id;
+}
+
+for (const [ritmo, over] of Object.entries(RITMOS)) {
+  test(`#38 N2 (${ritmo}) abrir o app sem rede e depois editar "todas": a ocorrência gêmea do outro aparelho ganha o valor novo`, async (t) => {
+    const id = await extendedBefore(t, over, (rid) => A.editRecurring(tx(rid, '2027-03-05'), 'all', { amount_cents: 120000 }));
+    assert.deepEqual(srvPending(id).map((x) => x.date), datas(over, over.start_date, '2027-12-09'), 'uma por data');
+    assert.deepEqual([...new Set(srvPending(id).map((x) => x.amount_cents))], [120000], 'nenhuma pendente com o valor antigo');
+    await twoMonthsLater(t);
+    assert.deepEqual(srvPending(id).map((x) => x.date), datas(over, over.start_date, '2028-02-09'));
+    assert.deepEqual([...new Set(srvPending(id).map((x) => x.amount_cents))], [120000]);
+  });
+
+  test(`#38 N2 (${ritmo}) abrir o app sem rede e depois "esta e as próximas": nenhuma data em dobro; as anteriores ficam intactas`, async (t) => {
+    let antes;
+    const id = await extendedBefore(t, over, (rid) => {
+      antes = plain(occ(rid).filter((x) => x.date < '2027-03-05'));
+      return A.editRecurring(tx(rid, '2027-03-05'), 'following', { amount_cents: 150000 });
+    });
+    const nova = srv.live('recurrence').find((r) => r.id !== id);
+    assert.deepEqual([srvRule(id).end_date, nova.end_date], ['2027-03-04', null]);
+    assert.deepEqual(plain(srv.live('transaction').filter((x) => x.recurrence_id === id)), antes, 'as anteriores ao "a partir de" não mudam; nada da antiga depois do fim');
+    assert.deepEqual(srvPending(nova.id).map((x) => x.date), datas(over, '2027-03-05', '2027-12-09'));
+    assert.deepEqual([...new Set(srvPending(nova.id).map((x) => x.amount_cents))], [150000]);
+    await twoMonthsLater(t);
+    assert.deepEqual(plain(srv.live('transaction').filter((x) => x.recurrence_id === id)), antes);
+    assert.deepEqual(srvPending(nova.id).map((x) => x.date), datas(over, '2027-03-05', '2028-02-09'));
+  });
+
+  test(`#38 N2 (${ritmo}) abrir o app sem rede e depois encerrar: nenhuma pendente depois do fim`, async (t) => {
+    const id = await extendedBefore(t, over, (rid) => A.endRecurrence(rid));
+    assert.deepEqual([srvRule(id).active, srvRule(id).end_date], [false, '2026-12-05']);
+    assert.deepEqual(srvPending(id).map((x) => x.date), datas(over, over.start_date, '2026-12-05'), 'só as atrasadas ficam');
+    await twoMonthsLater(t);
+    assert.deepEqual(srvRule(id).active, false);
+    assert.deepEqual(srvPending(id).map((x) => x.date), datas(over, over.start_date, '2026-12-05'));
+  });
+}
+
+// N5: condições do acerto pós-pull que não tinham teste (mutações que sobreviviam).
+test('#38 N5 o acerto pós-pull não toca em ocorrência efetivada', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  otherOpens('2026-12-06');
+  const { id: tid, ...twin } = srv.live('transaction').find((x) => x.date === '2027-12-05');
+  srv.put('transaction', tid, { ...twin, status: 'paid', paid_at: '2026-12-06' });
+  at(t, 2026, 12, 7);
+  online = true;
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.equal(srvRule(id).amount_cents, 120000);
+  assert.deepEqual(srv.live('transaction').find((x) => x.id === tid), { id: tid, ...twin, status: 'paid', paid_at: '2026-12-06' }, 'efetivada fica como foi efetivada');
+});
+
+test('#38 N5 o acerto pós-pull roda uma vez só: o que o usuário mudar depois na ocorrência fica', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  await back(t);
+  assert.equal(tx(id, '2027-12-05').amount_cents, 120000, 'o acerto rodou');
+  assert.deepEqual(await db.getMeta('merged'), {}, 'e não fica marcado para rodar de novo');
+  await A.editRecurring(tx(id, '2027-12-05'), 'one', { amount_cents: 99900 });
+  await settle();
+  await settle();
+  assert.equal(srvPending(id).find((x) => x.date === '2027-12-05').amount_cents, 99900);
+});
+
+test('#38 N5 o acerto pós-pull espera a fila esvaziar', async (t) => {
+  const id = await deviceA(t);
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  otherOpens('2026-12-06');
+  at(t, 2026, 12, 7);
+  online = true;
+  // o usuário grava outra coisa enquanto a sincronização está no pull: ela termina "ok" com a fila ocupada
+  const f = globalThis.fetch;
+  let saved = false;
+  globalThis.fetch = async (url, init) => {
+    if (init.method !== 'POST' && !saved) (saved = true, await db.save('account', 'acc2', { name: 'Outra', type: 'cash', initial_balance_cents: 0, archived: false }));
+    return f(url, init);
+  };
+  try {
+    await once();
+  } finally {
+    globalThis.fetch = f;
+  }
+  assert.equal(await db.pending(), 1);
+  assert.deepEqual(Object.keys(await db.getMeta('merged')), [id], 'com fila pendente o acerto fica para a próxima');
+  assert.equal(tx(id, '2027-12-05').amount_cents, 100000);
+  await settle();
+  assert.deepEqual(await db.getMeta('merged'), {});
+  assert.equal(srvPending(id).find((x) => x.date === '2027-12-05').amount_cents, 120000);
+});
+
+test('#38 N5 ritmo mudado no lugar: a ocorrência que o outro aparelho gerou numa data do ritmo novo fica (a mesma, não outra)', async (t) => {
+  const id = await deviceA(t);
+  await A.editRule(id, '2026-08-05', { interval_n: 2 }); // 05/08/2026, 05/10, 05/12 … 05/12/2027 cai no ritmo novo
+  assert.equal(app.recurrences.length, 1, 'sem nada para guardar, a própria regra muda');
+  assert.deepEqual(otherOpens('2026-12-06'), ['2027-12-05']);
+  const tid = srv.live('transaction').find((x) => x.date === '2027-12-05').id;
+  at(t, 2026, 12, 7);
+  online = true;
+  await settle();
+  assert.deepEqual(plain(app.rejected), []);
+  assert.equal(srvRule(id).interval_n, 2);
+  const bim = occurrences({ frequency: 'monthly', interval_n: 2, start_date: '2026-08-05', end_date: null }, '2026-08-05', '2027-12-07');
+  assert.deepEqual(srvPending(id).map((x) => x.date), bim);
+  assert.equal(srvPending(id).at(-1).id, tid, 'a de 05/12/2027 é a que o outro aparelho gerou');
+  assert.equal(srv.ops.filter((o) => o.action === 'delete' && o.id === tid).length, 0);
 });
