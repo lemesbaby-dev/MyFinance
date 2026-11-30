@@ -1386,3 +1386,70 @@ test('#33 data no limite de 1900..2200: mensagem do campo, nunca o erro cru', as
   await assert.rejects(A.editRule(r.id, '1900-01-01', { frequency: 'weekly' }), friendly('from'));
   assert.equal(await db.pending(), q);
 });
+
+// ---------- issue #30: data da ocorrência ao editar ----------
+
+test('#30 mover a ocorrência para a data de outra viva da mesma repetição é recusado no campo, nos três escopos; nada é gravado', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2027-06-05'), true);
+  const q = await db.pending();
+  const snap = () => JSON.stringify([app.recurrences, app.transactions]);
+  const before = snap();
+  for (const scope of ['one', 'following', 'all']) {
+    await assert.rejects(A.editRecurring(tx(r.id, '2027-01-05'), scope, { amount_cents: 20000, date: '2027-02-05' }), fieldErr('date', /já tem um lançamento em 05\/02\/2027/), scope);
+  }
+  await assert.rejects(A.editRecurring(tx(r.id, '2027-01-05'), 'all', { date: '2027-06-05' }), fieldErr('date', /05\/06\/2027/), 'efetivada também ocupa a data');
+  await assert.rejects(A.saveTx(tx(r.id, '2027-06-05').id, { date: '2027-07-05' }), fieldErr('date', /05\/07\/2027/), 'efetivada editada direto');
+  assert.equal(await db.pending(), q);
+  assert.equal(snap(), before);
+});
+
+test('#30 data livre, data de ocorrência excluída e (em "esta e as próximas") data de quem fica na repetição antiga seguem valendo', async (t) => {
+  clock(t);
+  const r = await monthly();
+  const all = dates(r.id);
+  const moved = (from, to) => all.map((d) => (d === from ? to : d)).sort();
+
+  await A.editRecurring(tx(r.id, '2027-01-05'), 'one', { date: '2027-01-07' });
+  assert.deepEqual(dates(r.id), moved('2027-01-05', '2027-01-07'), 'data livre: só a clicada muda');
+  await A.editRecurring(tx(r.id, '2027-01-07'), 'all', { amount_cents: 20000, date: '2027-01-05' });
+  assert.deepEqual(dates(r.id), all, 'a data que ela mesma deixou está livre');
+
+  await A.deleteRecurring(tx(r.id, '2027-04-05'), 'one');
+  await A.editRecurring(tx(r.id, '2027-03-05'), 'one', { date: '2027-04-05' });
+  assert.deepEqual(dates(r.id), all.filter((d) => d !== '2027-03-05'), 'excluída não ocupa a data');
+
+  // "esta e as próximas": a clicada vai para a regra nova; 05/12 (anterior) e 05/06 (efetivada) ficam na antiga, sem colisão
+  await A.setPaid(tx(r.id, '2027-06-05'), true);
+  for (const [from, to] of [['2027-02-05', '2026-12-05'], ['2027-05-05', '2027-06-05']]) {
+    const id = tx(r.id, from)?.id ?? app.transactions.find((x) => x.date === from).id;
+    await A.editRecurring(app.transactions.find((x) => x.id === id), 'following', { amount_cents: 30000, date: to });
+    const now = app.transactions.find((x) => x.id === id);
+    assert.equal(now.date, to);
+    assert.notEqual(now.recurrence_id, r.id);
+  }
+  // e recusa a data de uma das seguintes, que são religadas junto com ela
+  const n = app.transactions.find((x) => x.date === '2027-07-05');
+  await assert.rejects(A.editRecurring(n, 'following', { date: '2027-08-05' }), fieldErr('date', /05\/08\/2027/));
+  const live = app.transactions.filter((x) => x.recurrence_id).map((x) => x.date).sort();
+  assert.deepEqual(live, [...all.filter((d) => !['2027-02-05', '2027-03-05', '2027-05-05'].includes(d)), '2026-12-05', '2027-06-05'].sort(), 'nenhuma data sumiu nem nasceu');
+  await assertStable(t);
+});
+
+test('#30 "esta e as próximas" numa ocorrência movida para depois da data final: a repetição antiga não ganha data final posterior', async (t) => {
+  clock(t);
+  const r = await monthly({ end_date: '2027-03-27' });
+  const last = tx(r.id, '2027-03-05');
+  await A.editRecurring(last, 'one', { date: '2027-05-06' });
+  await A.editRecurring(tx(r.id, '2027-05-06'), 'following', { amount_cents: 20000, date: '2027-05-06' });
+  assert.equal(rule(r.id).end_date, '2027-03-27', 'fica o menor entre a data final que já tinha e a véspera');
+  const n = other(r.id);
+  assert.deepEqual([n.end_date, n.amount_cents, dates(n.id)], ['2027-03-27', 20000, ['2027-05-06']]);
+  assert.deepEqual(dates(r.id), expected(r, '2026-08-05', '2027-02-05'));
+
+  const s = await monthly({ description: 'Internet', end_date: '2027-03-27' });
+  await A.editRecurring(tx(s.id, '2027-01-05'), 'following', { amount_cents: 20000 });
+  assert.equal(rule(s.id).end_date, '2027-01-04', 'véspera quando ela vem antes');
+  await assertServerAccepts();
+});
