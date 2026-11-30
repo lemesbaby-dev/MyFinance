@@ -95,7 +95,7 @@ O app abre sem internet (service worker guarda o casco; os dados ficam no aparel
 |---|---|---|
 | POST | `/api/auth/google` · `/api/auth/logout` · GET `/api/auth/me` | login Google, sessão |
 | GET | `/api/sync?since=<rev>` | mudanças do usuário após o cursor (pull) |
-| POST | `/api/sync` | lote de operações da fila do app, idempotente por `op_id` (push) |
+| POST | `/api/sync` | lote de operações da fila do app, idempotente por `op_id` (push); com `base_rev`, operação sobre versão antiga volta `stale` em vez de sobrescrever |
 | GET | `/api/export?format=json` | todos os documentos do usuário (download) |
 | DELETE | `/api/account` | `{"confirm_email": "..."}`: apaga a conta e tudo dela |
 | GET | `/api/health` | liveness + ping no banco |
@@ -116,4 +116,4 @@ Autenticação: `POST /api/auth/google` troca o ID token do Google por uma sess�
 3. Importação **OFX/CSV**.
 4. Open Finance (Pluggy/Belvo) — só se valer o custo.
 
-Pendências conhecidas (ver `docs/05-plano-de-entregas.md`): limpeza (GC) de tombstones e detecção de conflito por `base_rev`.
+Editar o mesmo item em dois aparelhos offline não perde nada em silêncio: a alteração que chega depois vira um aviso em *Mais › Recusados* e a pessoa escolhe (`docs/02-arquitetura-offline.md`, "Conflito por `base_rev`"). Pendências conhecidas: `docs/05-plano-de-entregas.md`.

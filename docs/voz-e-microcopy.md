@@ -26,6 +26,7 @@ Dizem **o que aconteceu e o que fazer**, sem culpar. Erro de campo é local e es
 - Tela/lista: título "Não deu certo", texto "Confira a conexão e tente de novo.", botão "Tentar de novo".
 - Salvar: "Não foi possível salvar" + a causa quando houver.
 - Servidor recusou: "Estas alterações não foram aceitas e não entram nos saldos. Descarte para voltar ao que o servidor tem, ou edite o item e salve de novo." · "foi excluído em outro aparelho" · "não foi enviado; salve de novo para manter".
+- Mudou em outro aparelho (conflito): "mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá" + "A sua versão é diferente em: valor, notas." · botões "Usar a minha" / "Deixar como está". Exclusão: "mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído" · "Excluir" / "Deixar como está". Sem "conflito", "versão do servidor" ou "rev" na tela.
 - App desatualizado (409 do servidor): "Atualize o app: feche e abra de novo.".
 
 ## Estados vazios

@@ -136,3 +136,26 @@ Ordem recomendada:
    antigo. Neles a sincronização para (envio e recebimento) com "Atualize o app: feche e abra de novo."; a fila fica intacta
    e fechar e abrir o app com rede já traz a versão nova, que refaz a cópia local sozinha.
 4. **Rollback**: não há (ver acima).
+
+## 9. Release do conflito por `base_rev` (issue #26)
+
+Sem migração de schema e sem variável nova. Front e servidor sobem na mesma imagem (seção 2): não há ordem entre eles.
+O protocolo é aditivo: o app novo manda `base_rev` por operação e o servidor responde `stale` quando o documento mudou
+depois disso; quem não manda `base_rev` (app antigo em cache) segue exatamente como antes.
+
+O que esperar depois de subir:
+
+- Em cada aparelho, a 1ª sincronização com o app novo **relê tudo uma vez** (`since=0`) para gravar o `rev` de cada
+  documento na cópia local. É um pull maior, uma vez só. Usuário que já teve limpeza de tombstones (`gc_rev > 0`) recebe
+  nessa releitura o 409 de sempre e o app troca a cópia local sozinho (a fila pendente é mantida).
+- Até essa releitura terminar, o que for editado sobe sem `base_rev` (último documento vence, como antes).
+- Conflito aparece para a pessoa em *Mais › Recusados pelo servidor*, com "Usar a minha" / "Deixar como está".
+
+Verificação além da seção 3: em dois aparelhos (ou duas abas anônimas) da mesma conta, deixe um offline, edite o mesmo
+lançamento nos dois, sincronize primeiro o que ficou online e depois o outro: o segundo mostra o aviso em Mais e o
+lançamento fica com a versão do primeiro até a pessoa escolher.
+
+**Rollback: só código (seção 5), sem restaurar backup.** O app novo que ficar em cache recebe 400 no primeiro lote
+(o servidor antigo recusa o campo `base_rev`), reenvia o mesmo lote sem o campo e segue; nada vira "recusado". A fila
+gravada pelo app novo não leva campo novo (as bases ficam em `meta.bases` do IndexedDB), então o app antigo também a
+envia. Avisos de conflito já gravados aparecem no app antigo como recusados comuns: "Descartar" relê o item do servidor.

@@ -28,7 +28,7 @@ Cada marco termina com algo que roda e foi validado. Ordem pensada para provar o
 
 ## Pendências conhecidas (fora do escopo da revisão independente)
 - ~~**GC de tombstones**~~: feito (issue #25). Tombstones com mais de `TOMBSTONE_RETENTION_DAYS` (padrão 180) são apagados pelo próprio servidor; aparelho com cursor anterior à limpeza refaz a cópia local mantendo a fila (ver "Limpeza de tombstones" em `docs/02`, que lista as limitações que sobraram).
-- **Detecção de conflito por `base_rev`**: hoje é "última escrita vence por documento" (ver `docs/02`); editar o mesmo item em dois aparelhos offline perde a edição que chegar primeiro.
+- ~~**Detecção de conflito por `base_rev`**~~: feito (issue #26). Operação baseada em versão antiga não é aplicada e vira aviso em *Mais › Recusados* ("Usar a minha" / "Deixar como está"); sem mescla por campo (ver "Conflito por `base_rev`" em `docs/02`, com as limitações que sobraram).
 - Cópia externa do backup depende de configurar o destino no `scripts/backup.sh` (rclone/scp); restauração real na VM ainda por fazer.
 
 > Nota M2: bancos criados antes do M2 (M1) devem ser recriados; sem migração (nunca houve deploy).

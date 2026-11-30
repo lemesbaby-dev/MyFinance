@@ -51,14 +51,16 @@ com `kind` ∈ `account | category | recurrence | transaction`. `rev` é um cont
 
 **Push** — `POST /api/sync` (lote ≤ 500 operações, aplicado numa transação):
 ```json
-{ "cursor": 42, "ops": [ { "op_id": "uuid", "kind": "transaction", "id": "uuid", "action": "upsert|delete", "data": { … } } ] }
+{ "cursor": 42, "ops": [ { "op_id": "uuid", "kind": "transaction", "id": "uuid", "action": "upsert|delete", "data": { … }, "base_rev": 40 } ] }
 ```
-Resposta `{ results: [{op_id, status, error?}] }`, com `status`:
+`base_rev` (opcional, issue #26) é o `rev` do documento em que a operação se baseou; ver "Conflito por `base_rev`".
+Resposta `{ results: [{op_id, status, error?, rev?, data?}] }`, com `status`:
 
 | status | significado | o app faz |
 |---|---|---|
-| `ok` | aplicada | tira da fila |
-| `dup` | `op_id` já aplicado (reenvio após queda de rede) | tira da fila |
+| `ok` | aplicada; `rev` é o do documento depois dela | tira da fila; a cópia local e as próximas operações do documento passam a partir desse `rev` |
+| `dup` | `op_id` já aplicado (reenvio após queda de rede); traz `rev` só se o documento ainda é o que a operação gravou | tira da fila; com `rev`, idem `ok` |
+| `stale` | o documento mudou depois do `base_rev` da operação: **nada é gravado**; `rev` e `data` trazem a versão atual. Só para operação que mandou `base_rev` | tira da fila, passa a mostrar a versão do servidor e guarda a do aparelho num aviso em *Mais › Recusados* para o usuário escolher |
 | `gone` | item já excluído (exclusão vence edição) | tira da fila; o pull traz o tombstone; **aparece na lista de recusados** ("foi excluído em outro aparelho") |
 | `conflict` | INSERT de ocorrência de recorrência duplicada (outro aparelho já gerou o mesmo dia), ou gerada por cópia antiga além do encerramento da regra (ver "Regra de recorrência escrita por cópia antiga") | descarta a cópia local |
 | `rejected` | inválida (`error`) — formato, referências, cota, limite diário, ou UPDATE que colidiria com outra ocorrência da recorrência | registra para a interface mostrar: contador na barra de status e na aba Mais; o item fica marcado "não enviado" e **fora dos saldos** até ser descartado ou corrigido (salvar de novo) |
@@ -67,13 +69,91 @@ Só `ok` entra em `sync_ops` (reenviar uma recusada devolve o mesmo status). `de
 Referências já presentes no documento gravado não são revalidadas na edição. `GET /api/sync` devolve também `rev`:
 se o cursor do app for maior, o servidor foi restaurado de backup e o app reenfileira tudo e refaz o pull.
 
-**Conflitos**: *última escrita vence* por documento, na ordem de chegada; **exclusão vence edição**.
-⚠️ **Limitação conhecida**: não há detecção de conflito por `base_rev`. Se dois aparelhos editam o mesmo documento
-offline, a edição que chegar por último substitui a outra por inteiro (todos os campos do documento, não só o que mudou).
-`pay/unpay` é um upsert do lançamento inteiro (`status` + `paid_at`).
+**Conflitos**: ver a seção seguinte. `pay/unpay` é um upsert do lançamento inteiro (`status` + `paid_at`).
+
+### Conflito por `base_rev` (issue #26)
+Regra: **operação baseada em versão antiga não é aplicada, e o usuário escolhe**. Nenhuma edição some em silêncio; não há
+mescla por campo (o documento é a unidade).
+
+**Onde a base fica (app)**. Cada documento da cópia local guarda `rev`: o `rev` do servidor de que a cópia descende. Vem do
+pull e da resposta do push; `0` = criado no aparelho e ainda não enviado; ausente = gravado pela versão anterior do app.
+Ao gravar, a operação recebe o `rev` da cópia naquele instante. As bases ficam em `meta.bases` (`seq → rev`), **fora** do
+registro da operação: o app anterior manda no push todo campo da operação que não conhece, e o servidor anterior recusa campo
+desconhecido; assim a fila gravada pela versão nova continua enviável depois de um rollback. No envio a base vira `base_rev`.
+Sem base conhecida a operação vai sem o campo e vale a regra antiga (último documento vence; "cópia antiga" por cursor).
+Na 1ª sincronização da versão nova o pull relê desde 0 uma vez para carimbar os `rev` (marca `revs` em `meta`).
+
+**Regra do servidor** (`apply` em `store/sync.go`), para os quatro tipos de documento:
+
+| operação com `base_rev` | documento no servidor | resultado |
+|---|---|---|
+| upsert ou delete | `rev` ≤ `base_rev` (ninguém mexeu) | aplica |
+| upsert | mudou, mas o conteúdo normalizado é idêntico ao que chegou | `ok`, sem gravar (dois aparelhos fizeram a mesma coisa) |
+| upsert | mudou desde a base | `stale` |
+| delete | mudou desde a base | `stale`: **não exclui** (a edição do outro aparelho sumiria) |
+| upsert | excluído | `gone`, como sempre (exclusão vence edição, e aparece em Recusados) |
+| delete | excluído ou desconhecido | `ok`, sem efeito |
+| upsert | não existe (inclusive tombstone já coletado) | cria, como sempre |
+
+- **Edições encadeadas offline** do mesmo documento levam todas a mesma base. No mesmo lote, o servidor usa como base o `rev`
+  que o próprio lote acabou de deixar no documento. Entre lotes, o `ok` devolve o `rev` e o app regrava a base das operações
+  seguintes do mesmo documento na mesma transação em que tira a operação da fila (`db.settle`).
+- **Resposta perdida**: o reenvio volta `dup`. Se o documento gravado ainda é o que aquela operação mandou (comparação do
+  conteúdo normalizado; tombstone, no caso de exclusão), o `dup` traz o `rev` e a cadeia continua. Se outro aparelho mexeu no
+  meio, vem sem `rev`: as operações seguintes mantêm a base antiga e voltam `stale`. Não há coluna nova em `sync_ops`.
+- **`stale` não entra em `sync_ops`**: reenviar devolve `stale` de novo.
+- **Ressincronização 409** (`replaceAll`): a fila, as bases e o `rev` da cópia local dos itens na fila não são tocados. O
+  reenvio é julgado pelo `rev` que o aparelho tinha, e não pelo cursor novo.
+- **Isolamento**: a base só é comparada com o documento do próprio usuário; o `stale` só devolve documento dele.
+
+**No app** (`sync.js` `push`, `db.js` `settle`). No `stale`, a cópia local vira a versão do servidor (que entra nos saldos) e a
+versão do aparelho fica guardada no aviso (`conflict: true`, um por documento, sempre a última). Em *Mais › Recusados*:
+
+- alteração: "mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá", mais os campos em que a versão
+  do aparelho difere. **Usar a minha** regrava o documento inteiro do aparelho sobre a versão atual; **Deixar como está** só
+  tira o aviso.
+- exclusão: "mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído". O item volta para a lista.
+  **Excluir** refaz a exclusão; **Deixar como está** mantém.
+- Editar o item e salvar também resolve o aviso. Gravação automática não apaga aviso.
+
+**Extensão automática das repetições** (`extendRecurrences`, marca `auto`): a regravação da regra leva a base da regra que foi
+**lida** (não a da cópia local na hora de gravar). Se a regra mudou em outro aparelho, ou a cópia local foi trocada entre a
+leitura e a gravação, o servidor responde `stale`, o app descarta a regravação **sem aviso**, fica com a regra do servidor e
+estende de novo depois do sync. Ela não sobrescreve mais descrição, valor, data final nem nenhum outro campo.
+
+**Compatibilidade**
+
+| | servidor com #26 | servidor anterior (rollback) |
+|---|---|---|
+| **app com #26** | `base_rev` por operação; `stale` | o 400 de campo desconhecido cita `base_rev`: o app reenvia o **mesmo lote** sem o campo e segue na regra antiga até o fim do envio; a fila não vira "recusado" |
+| **app anterior (em cache)** | não manda `base_rev`: tudo como antes (`rev`/`data` a mais na resposta são ignorados; nunca recebe `stale`) | como antes; a fila que o app novo tenha gravado não leva campo novo |
+
+Sem migração de schema. O app anterior lendo dados gravados pelo novo: o `rev` na cópia local é ignorado (e some na próxima
+gravação: rev desconhecido, regra antiga), e um aviso de conflito aparece como recusado comum (descartar relê do servidor).
+
+⚠️ **Limitações** da detecção de conflito:
+(a) É por documento inteiro. Editar campos diferentes do mesmo item em dois aparelhos gera aviso, e "Usar a minha" regrava todos
+os campos do aparelho (a lista de campos diferentes fica à vista). Mescla por campo ficou de fora.
+(b) Ações que gravam vários documentos (editar "todas", mudar o dia, "esta e as próximas", excluir categoria) são julgadas
+documento a documento: os que estavam em dia são aplicados e cada um dos outros vira um aviso. Não há "resolver todos".
+(c) A extensão automática de outro aparelho sobe o `rev` da regra. Uma edição offline da regra feita sobre a versão anterior
+vira aviso mesmo que ninguém tenha mexido nela "à mão".
+(d) A base é a da cópia local na hora de salvar, não a da tela aberta. Se a alteração de outro aparelho chega por sync com o
+formulário do mesmo item aberto, salvar grava por cima sem aviso.
+(e) Sem base conhecida vale "último vence": app anterior em cache, fila gravada por ele, e o que for editado depois da
+atualização e antes do 1º pull completo.
+(f) Ocorrências que a cópia antiga gerou antes de receber a edição da regra entram com os valores antigos (criação não tem
+base). A regra não é mais sobrescrita, mas esses lançamentos ficam para corrigir à mão.
+(g) Servidor restaurado de backup: os `rev` do aparelho são de outra linha do tempo até ele refazer o pull; nesse intervalo a
+comparação pode não acusar nada (equivale ao comportamento anterior).
+(h) O aviso existe só no aparelho que perdeu. Descartá-lo ("Deixar como está") apaga a versão dele, por escolha.
 
 **Regra de recorrência escrita por cópia antiga** (issue #29). Um aparelho que fica semanas sem abrir estende as
 recorrências com a regra que tem: regrava o documento inteiro, sem o encerramento que outro aparelho fez, e gera ocorrências nela.
+Desde a issue #26 o app novo manda `base_rev`: a regravação da regra feita sobre a cópia antiga volta `stale` e é descartada
+inteira (seção anterior). A mescla por cursor descrita abaixo (`staleRule`) ficou **só para operação sem `base_rev`** (app
+anterior em cache, fila antiga, cópia ainda sem `rev`); a barreira das ocorrências pendentes (`pastEnd`) continua por cursor
+para todos, porque criação de ocorrência não tem base própria.
 Duas camadas impedem que isso desfaça o encerramento e duplique lançamentos:
 
 - **App**: `init` não estende mais as recorrências; quem estende é o `onStatus`, depois de uma sincronização completa
@@ -91,38 +171,42 @@ Duas camadas impedem que isso desfaça o encerramento e duplique lançamentos:
   estendeu antes, e a ordem regra/ocorrências dentro do lote não muda o resultado. Efetivado e lançamento que já existe
   (UPDATE) nunca são barrados.
   A decisão vale por lote e é tomada no 1º contato com a regra: as escritas do próprio lote não contam como "outro aparelho".
-- Quem está em dia (cursor ≥ `rev` da regra) grava o que quiser: tirar ou adiar a data final e reativar continuam valendo.
+- Quem está em dia (cursor ≥ `rev` da regra, ou `base_rev` igual ao `rev` dela) grava o que quiser: tirar ou adiar a data final
+  e reativar continuam valendo.
 
-⚠️ **Limitações**: (1) o cursor é por app, não por documento, e fica **atrás da própria escrita** do aparelho mais vezes do que
+⚠️ **Limitações**: (1) **resolvida para o app com `base_rev` (issue #26)**: a base é por documento e acompanha a própria
+escrita do aparelho (o `ok` devolve o `rev`), então afrouxar a regra vale mesmo com o cursor atrás. O que segue vale só para
+operação sem `base_rev`: o cursor é por app, não por documento, e fica **atrás da própria escrita** do aparelho mais vezes do que
 parece: sempre que o pull seguinte ao push não completa (app fechado ou rede caindo entre os dois), em lotes diferentes do mesmo
 envio (fila com mais de 200 operações, ou resposta perdida e reenvio), e o cursor gravado volta a 0 depois de qualquer
 `conflict`/`gone`/`rejected` ou de descartar um recusado, até o próximo pull (que vem depois do push). Nesse intervalo o aparelho
 é tratado como cópia antiga da regra que ele mesmo acabou de gravar: **afrouxar a regra (tirar ou adiar a data final, reativar)
 é desfeito em silêncio** (o push responde `ok`, vale o mais restritivo, e uma pendente nova além do fim antigo volta `conflict`
 e é descartada). Hoje nenhum fluxo do app afrouxa uma regra (editar valor/descrição passa normalmente: só os três campos são
-mesclados), mas "tirar/adiar a data final" (issue #33) cai nisso. Só o `base_rev` por operação (issue #26) resolve.
+mesclados), mas "tirar/adiar a data final" (issue #33) cai nisso.
 (2) Lançamento pendente que a cópia antiga gerou além do encerramento **e** o usuário editou offline sem efetivar é descartado junto.
 (3) Servidor restaurado de backup: o app reenvia tudo com cursor 0, então a regra fica com o encerramento mais restritivo entre o
 backup e o aparelho, e não é recriado um pendente que o usuário moveu para depois do fim da regra nem **nenhum** pendente de
 regra desativada, com ou sem data final, mesmo com data até o `end_date`: uma atrasada de regra encerrada ("encerrar" deixa as
 atrasadas pendentes) ou uma efetivada de repetição excluída que o usuário "desefetivou", que o backup não tinha, não voltam.
-(4) App novo contra servidor antigo (rollback): só a camada do app vale; a extensão feita offline segue sem proteção, como antes.
+(4) App novo contra servidor antigo (rollback): só a camada do app vale; a extensão feita offline segue sem proteção, como antes
+(e sem `base_rev`: o app reenvia o lote sem o campo, ver a matriz de compatibilidade).
 (5) Efetivado nunca é barrado. Se o usuário efetiva offline uma ocorrência que a cópia antiga gerou além do encerramento e a
 regra tinha sido dividida ("editar esta e as próximas" em outro aparelho), a regra nova já tem a pendente dela na mesma data:
 ficam **uma efetivada (regra antiga) e uma pendente (regra nova) no mesmo dia**. Nada do usuário se perde e as duas aparecem
 na lista; quem sobra é excluído à mão.
 (6) Aparelho parado além da retenção do GC (ver "Limpeza de tombstones"): o push dá 409, a cópia local é trocada e a fila sobe
 com o cursor **novo**, então a proteção do servidor não atua. O app tira da fila, na troca, a extensão automática das
-recorrências (e a refaz depois, sobre a regra do servidor), mas **não** tira o que o usuário gravou: uma edição offline da regra
-(documento inteiro, feito sobre a cópia antiga) regrava a regra sem o encerramento do outro aparelho, e uma pendente gerada pela
-extensão que o usuário editou sem efetivar entra mesmo além do fim. O mesmo vale para fila gravada por versão anterior do app
-(sem a marca `auto`) e para o app antigo em cache, que estende ao abrir. Efeito colateral de tirar a extensão da fila: a regra
+recorrências (e a refaz depois, sobre a regra do servidor), mas **não** tira o que o usuário gravou. **Resolvido pela issue #26**:
+a edição offline da regra (documento inteiro, feito sobre a cópia antiga) sobe com a base antiga, volta `stale` e vira aviso
+de conflito; o encerramento do outro aparelho fica. **Continua**: uma pendente gerada pela extensão que o usuário editou sem
+efetivar entra mesmo além do fim (criação não tem base), e a regra gravada sem `base_rev` (fila de versão anterior do app, sem
+a marca `auto`, ou app antigo em cache, que estende ao abrir) regrava sem o encerramento. Efeito colateral de tirar a extensão da fila: a regra
 do servidor tem `generated_until` menor e a extensão refeita gera de novo as datas, então uma ocorrência gerada pela extensão
 que o usuário **excluiu** offline volta, e uma que ele **mudou de data** offline fica duplicada (a movida e uma nova na data
-original); nada se perde, sobra excluir à mão. Há ainda uma corrida: `extendRecurrences` lê as regras e grava depois; se uma
-troca ou atualização da cópia local (`replaceAll`/`applyChanges`) commita entre os dois, a regra da cópia antiga é gravada por
-cima da nova e sobe com o cursor novo (janela de milissegundos: a extensão offline rodando enquanto a rede volta).
-Só a issue #26 resolve os dois.
+original); nada se perde, sobra excluir à mão. A corrida do `extendRecurrences` (ler as regras, e uma troca ou atualização da
+cópia local commitar antes da gravação) foi **resolvida pela issue #26**: a regravação leva a base da regra que foi lida, o
+servidor responde `stale` e o app fica com a regra do servidor.
 
 **Isolamento e limites**: toda leitura/escrita filtra por `user_id`; ids e `op_id` valem por usuário.
 Cota: 50 mil documentos e 20 MB por usuário, 16 KB por documento; os contadores (`rows_n`, `bytes_n`, `total_n`) ficam em `users`
@@ -175,8 +259,8 @@ documento.
 o servidor grava `null` ("cura"). `account_id`, `transfer_account_id` e `recurrence_id` inválidos continuam `rejected`.
 Datas valem de 1900 a 2200 e valores < R$ 1 trilhão, no servidor e no app.
 
-**No app** (`frontend/src/lib/`): `db.js` (IndexedDB: `entities`, `outbox`, `meta`; grava dado e operação na
-mesma transação), `sync.js` (push → pull; offline não é erro), `session.js` (de quem é o token e a cópia local), `uuid.js` (UUIDv7).
+**No app** (`frontend/src/lib/`): `db.js` (IndexedDB: `entities` com o `rev` de cada documento, `outbox`, `meta`; grava dado,
+operação e a base dela na mesma transação), `sync.js` (push → pull; offline não é erro), `session.js` (de quem é o token e a cópia local), `uuid.js` (UUIDv7).
 O pull **não sobrescreve** item com alteração local ainda na fila. Ao trocar de usuário no aparelho, a cópia local é zerada.
 Se a cópia é de outra conta com alterações não enviadas (ou recusadas), o token da conta nova **não é gravado** (fica em memória) até
 o usuário escolher "Descartar e continuar" ou entrar com a outra conta; o token salvo leva o `userId` e, ao abrir, é comparado com
