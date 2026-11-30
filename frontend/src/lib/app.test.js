@@ -42,7 +42,7 @@ const db = await import('./db.js');
 const sync = await import('./sync.js');
 const A = await import(pathToFileURL(join(dir, 'app.svelte.mjs')).href);
 const { app } = A;
-const { addMonths, addDays, horizon, todayISO, materialize } = await import('./finance.js');
+const { addMonths, addDays, horizon, todayISO, occurrences, isValidISO, materialize } = await import('./finance.js');
 const { uuidv7 } = await import('./uuid.js');
 
 beforeEach(async () => {
@@ -785,4 +785,604 @@ test('editRule: muda só as pendentes a partir da data; anteriores e efetivadas 
   await A.editRule(s.id, mine[0].date, { description: 'Novo nome', amount_cents: s.amount_cents, account_id: s.account_id, category_id: null });
   assert.equal(await db.pending(), q);
   await assert.rejects(A.editRule(s.id, mine[0].date, { amount_cents: 0 }), /Valor inválido/);
+});
+
+// ---------- issue #33: mudar dia/ritmo/data final e "Repetir de novo" (relógio controlado) ----------
+
+const NOW = new Date(2026, 10, 27, 12); // 27/11/2026: horizonte em 27/11/2027
+const clock = (t) => t.mock.timers.enable({ apis: ['Date'], now: NOW });
+const H = '2027-11-27';
+const monthly = (over = {}) => seed({ start_date: '2026-08-05', ...over }); // 05/08..05/11 atrasadas; 05/12/2026..05/11/2027 futuras
+const tx = (rid, date) => occ(rid).find((t) => t.date === date);
+const dates = (rid, status) => occ(rid).filter((t) => !status || t.status === status).map((t) => t.date);
+const expected = (r, from, to = H) => occurrences({ frequency: r.frequency, interval_n: r.interval_n, start_date: r.start_date, end_date: r.end_date }, from, to);
+const other = (...ids) => app.recurrences.find((r) => !ids.includes(r.id));
+
+// Servidor de mentira: reaplica a fila na ordem e falha no que o servidor recusaria (validate.go e sync.go).
+async function assertServerAccepts() {
+  const live = new Map();
+  const dead = new Set();
+  for (const o of await db.nextOps(100000)) {
+    const key = `${o.kind}/${o.id}`;
+    if (o.action === 'delete') { live.delete(key); dead.add(key); continue; }
+    assert.ok(!dead.has(key), `${key}: gravado depois de excluído`);
+    const d = o.data;
+    if (o.kind === 'recurrence') {
+      assert.ok(['daily', 'weekly', 'monthly', 'yearly'].includes(d.frequency) && Number.isInteger(d.interval_n) && d.interval_n >= 1 && d.interval_n <= 1000, `${o.id}: ritmo inválido`);
+      assert.ok(isValidISO(d.start_date) && (d.end_date == null || (isValidISO(d.end_date) && d.end_date >= d.start_date)), `${o.id}: data final ${d.end_date} antes do início ${d.start_date}`);
+    }
+    if (o.kind === 'transaction' && d.recurrence_id) {
+      assert.ok(live.get(key)?.recurrence_id === d.recurrence_id || live.has(`recurrence/${d.recurrence_id}`), `${o.id}: a regra tem de chegar antes`);
+      for (const [k, x] of live) assert.ok(k === key || !k.startsWith('transaction/') || x.recurrence_id !== d.recurrence_id || x.date !== d.date, `${d.date} duplicada na regra ${d.recurrence_id}`);
+    }
+    live.set(key, d);
+  }
+}
+
+// Vale depois de qualquer ação: estender 2x não muda nada; com o relógio adiantado só nasce o que o ritmo de uma
+// regra ativa pede, depois do horizonte antigo; nenhuma data repetida por regra; o servidor aceitaria tudo.
+async function assertStable(t) {
+  const snap = () => app.transactions.map((x) => `${x.recurrence_id}|${x.date}|${x.id}`).sort();
+  const before = snap();
+  const q = await db.pending();
+  await A.extendRecurrences();
+  await A.extendRecurrences();
+  assert.deepEqual(snap(), before, 'estender não muda nada');
+  assert.equal(await db.pending(), q, 'nem regrava regra');
+  const ids = new Set(app.transactions.map((x) => x.id));
+  t.mock.timers.setTime(+new Date(2027, 0, 20, 12));
+  await A.extendRecurrences();
+  await A.extendRecurrences();
+  for (const x of app.transactions.filter((y) => !ids.has(y.id))) {
+    const r = rule(x.recurrence_id);
+    assert.ok(x.date > H && r.active && occurrences(r, x.date, x.date).length === 1, `${x.date} não deveria nascer na regra ${r.id}`);
+  }
+  for (const r of app.recurrences) assert.equal(new Set(dates(r.id)).size, dates(r.id).length, `data repetida na regra ${r.id}`);
+  await assertServerAccepts();
+  t.mock.timers.setTime(+NOW);
+}
+
+test('#33 dia 5 → dia 10 a partir da próxima: antiga termina na véspera, atrasadas e efetivada ficam, nota é contada', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2026-08-05'), true);
+  await A.saveTx(tx(r.id, '2027-02-05').id, { notes: 'reajuste' });
+  await A.saveTx(tx(r.id, '2027-03-05').id, { amount_cents: 12345 }); // mudada à mão
+  const kept = occ(r.id).filter((x) => x.date < '2026-12-05');
+  const ch = { start_date: '2026-12-10', amount_cents: 20000 };
+  assert.deepEqual(A.scheduleImpact(r.id, '2026-12-05', ch), { rhythm: true, gone: 12, edited: 2, paid: 0, similar: null });
+  await A.editRule(r.id, '2026-12-05', ch);
+
+  const nr = other(r.id);
+  assert.deepEqual(occ(r.id), kept, 'efetivada e atrasadas iguais (mesmos ids e campos)');
+  assert.deepEqual([rule(r.id).end_date, rule(r.id).active, rule(r.id).amount_cents], ['2026-12-04', true, 10000]);
+  assert.deepEqual([nr.start_date, nr.frequency, nr.interval_n, nr.end_date, nr.amount_cents, nr.description, nr.account_id], ['2026-12-10', 'monthly', 1, null, 20000, 'Aluguel', r.account_id]);
+  assert.deepEqual(dates(nr.id), expected(nr, '2026-12-10'));
+  assert.equal(dates(nr.id).length, 12);
+  assert.ok(occ(nr.id).every((x) => x.status === 'pending' && x.amount_cents === 20000 && !x.notes));
+  await assertRuleBeforeOccurrences();
+  await assertStable(t);
+});
+
+test('#33 mensal → semanal a partir do meio e de data que não é ocorrência', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.editRule(r.id, '2027-03-05', { frequency: 'weekly' }); // sem data nova: a base é a data escolhida
+  const w = other(r.id);
+  assert.deepEqual(dates(r.id), expected(r, '2026-08-05', '2027-03-04'), 'as pendentes antes da data ficam');
+  assert.equal(rule(r.id).end_date, '2027-03-04');
+  assert.deepEqual([w.frequency, w.start_date], ['weekly', '2027-03-05']);
+  assert.deepEqual(dates(w.id), expected(w, '2027-03-05'));
+
+  await A.editRule(w.id, '2027-06-01', { frequency: 'monthly', interval_n: 1, start_date: '2027-06-01' }); // 01/06 não é sexta
+  const m = other(r.id, w.id);
+  assert.equal(rule(w.id).end_date, '2027-05-31');
+  assert.deepEqual(dates(w.id), expected(w, '2027-03-05', '2027-05-31'));
+  assert.deepEqual(dates(m.id), expected(m, '2027-06-01'));
+  assert.deepEqual(dates(m.id).slice(0, 2), ['2027-06-01', '2027-07-01']);
+  await assertStable(t);
+});
+
+test('#33 dia mais cedo (5 → 1): corta na data nova, sem lançamento dobrado no mês', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.editRule(r.id, '2026-12-05', { start_date: '2026-12-01' });
+  const nr = other(r.id);
+  assert.equal(rule(r.id).end_date, '2026-11-30');
+  assert.deepEqual(dates(r.id), ['2026-08-05', '2026-09-05', '2026-10-05', '2026-11-05']);
+  assert.deepEqual(dates(nr.id), expected(nr, '2026-12-01'));
+  // a metade antiga aparece como encerrada: "Repetir de novo" nela dobraria o aluguel
+  await assert.rejects(A.repeatAgain(r.id, '2026-12-05'), /parecida/);
+  await assertStable(t);
+});
+
+test('#33 intervalo 1 → 2: efetivada adiantada fica na regra antiga e a data dela não nasce de novo', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2027-02-05'), true);
+  const paid = tx(r.id, '2027-02-05');
+  await A.editRule(r.id, '2026-12-05', { interval_n: 2, start_date: '2026-12-05' });
+  const nr = other(r.id);
+  assert.equal(nr.interval_n, 2);
+  assert.deepEqual(tx(r.id, '2027-02-05'), paid);
+  assert.deepEqual(dates(nr.id), ['2026-12-05', '2027-04-05', '2027-06-05', '2027-08-05', '2027-10-05']);
+  assert.deepEqual(dates(r.id), ['2026-08-05', '2026-09-05', '2026-10-05', '2026-11-05', '2027-02-05']);
+  await assertStable(t);
+});
+
+test('#33 a partir da primeira: sem nada para guardar a regra muda no lugar; com efetivada a antiga encerra', async (t) => {
+  clock(t);
+  const r = await seed({ start_date: '2026-12-05' });
+  await A.editRule(r.id, '2026-12-05', { start_date: '2026-12-10' });
+  assert.equal(app.recurrences.length, 1, 'nenhuma regra vazia sobra');
+  assert.deepEqual([rule(r.id).start_date, rule(r.id).end_date, rule(r.id).active], ['2026-12-10', null, true]);
+  assert.deepEqual(dates(r.id), expected(rule(r.id), '2026-12-10'));
+
+  const s = await seed({ start_date: '2026-12-05' });
+  await A.setPaid(tx(s.id, '2026-12-05'), true); // paga adiantado
+  await A.editRule(s.id, '2026-12-05', { frequency: 'weekly' });
+  const w = other(r.id, s.id);
+  assert.deepEqual([rule(s.id).end_date, rule(s.id).active], ['2026-12-05', false], 'data final nunca antes do início');
+  assert.deepEqual(dates(s.id), ['2026-12-05']);
+  assert.deepEqual(dates(w.id), expected(w, '2026-12-12'), '05/12 já existe (efetivada): não nasce de novo');
+  await assertStable(t);
+});
+
+test('#33 data final: definir, mudar e tirar, sem data duplicada nem sumida', async (t) => {
+  clock(t);
+  const r = await monthly();
+  const all = dates(r.id);
+  await A.saveTx(tx(r.id, '2027-05-05').id, { notes: 'última' });
+  await A.setPaid(tx(r.id, '2027-06-05'), true); // paga adiantado, depois da data final que vem
+  assert.deepEqual(A.scheduleImpact(r.id, '2026-12-05', { end_date: '2027-03-31' }), { rhythm: false, gone: 7, edited: 1, paid: 0, similar: null });
+  await A.editRule(r.id, '2026-12-05', { end_date: '2027-03-31' });
+  assert.equal(app.recurrences.length, 1, 'mudar só a data final não divide a regra');
+  assert.equal(rule(r.id).end_date, '2027-03-31');
+  assert.deepEqual(dates(r.id, 'pending'), all.filter((d) => d <= '2027-03-31'));
+  assert.deepEqual(dates(r.id, 'paid'), ['2027-06-05']);
+  await assertStable(t);
+
+  const q = await db.pending();
+  await A.editRule(r.id, '2026-12-05', { end_date: '2027-03-31' });
+  assert.equal(await db.pending(), q, 'mesma data final: não grava');
+
+  await A.editRule(r.id, '2026-12-05', { end_date: '2027-07-31' }); // mais longe: nascem as que faltam
+  assert.deepEqual(dates(r.id), all.filter((d) => d <= '2027-07-31'));
+  await assertStable(t);
+
+  await A.editRule(r.id, '2026-12-05', { end_date: null, amount_cents: 15000 }); // tirar, junto com o valor
+  const nr = other(r.id); // há atrasadas antes da data: o valor divide a regra, como já fazia
+  assert.deepEqual([...dates(r.id), ...dates(nr.id)].sort(), all, 'todas as datas de volta, uma vez só');
+  assert.deepEqual([rule(r.id).end_date, nr.end_date, nr.amount_cents], ['2026-12-04', null, 15000]);
+  assert.deepEqual(dates(r.id, 'paid'), ['2027-06-05']);
+  assert.ok(occ(nr.id).every((x) => x.amount_cents === 15000));
+  await assertStable(t);
+
+  await assert.rejects(A.editRule(nr.id, '2026-12-05', { end_date: '2026-11-20' }), /antes de hoje/);
+  const f = await seed({ start_date: '2027-01-10' });
+  await assert.rejects(A.editRule(f.id, '2027-01-10', { end_date: '2026-12-31' }), /data final/);
+  await assert.rejects(A.editRule(f.id, '2027-01-10', { interval_n: 0 }), /intervalo/);
+  await assert.rejects(A.editRule(f.id, '2027-01-10', { start_date: '2027-02-30' }), /Data inválida/);
+  await assertStable(t);
+});
+
+test('#33 Repetir de novo: encerrada por endRecurrence, duas vezes seguidas, sem duplicar', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2026-08-05'), true);
+  await A.endRecurrence(r.id);
+  const old = rule(r.id);
+  const left = occ(r.id);
+  await A.repeatAgain(r.id, '2026-12-05');
+  const b = other(r.id);
+  assert.deepEqual(rule(r.id), old, 'a encerrada não é regravada');
+  assert.deepEqual(occ(r.id), left, 'nem os lançamentos dela');
+  assert.deepEqual([b.start_date, b.end_date, b.active, b.frequency, b.interval_n, b.amount_cents, b.description, b.kind, b.account_id, b.category_id],
+    ['2026-12-05', null, true, 'monthly', 1, 10000, 'Aluguel', 'expense', r.account_id, null]);
+  assert.deepEqual(dates(b.id), expected(b, '2026-12-05'));
+  await assertRuleBeforeOccurrences();
+
+  await assert.rejects(A.repeatAgain(r.id, '2026-12-05'), /parecida/); // toque dobrado: não cria outra
+  await assert.rejects(A.repeatAgain(b.id, '2027-01-05'), /parecida/); // a própria ainda está valendo
+  assert.equal(app.recurrences.length, 2);
+  await assertStable(t);
+
+  await A.endRecurrence(b.id);
+  assert.equal(occ(b.id).length, 0);
+  await A.repeatAgain(b.id, '2027-01-10');
+  const c = other(r.id, b.id);
+  assert.deepEqual(dates(c.id), expected(c, '2027-01-10'));
+  await assert.rejects(A.repeatAgain(r.id, '2027-02-30'), /Data inválida/);
+  await assertStable(t);
+});
+
+test('#33 Repetir de novo: acabou pela data final; data de recomeço que já tem lançamento não duplica', async (t) => {
+  clock(t);
+  const r = await seed({ start_date: '2026-03-05', end_date: '2026-09-30', interval_n: 2 });
+  assert.deepEqual(dates(r.id), ['2026-03-05', '2026-05-05', '2026-07-05', '2026-09-05']);
+  await A.saveTx(tx(r.id, '2026-09-05').id, { date: '2026-12-05' }); // atrasada adiada à mão para a data do recomeço
+  const old = rule(r.id);
+  await A.repeatAgain(r.id, '2026-12-05');
+  const b = other(r.id);
+  assert.deepEqual(rule(r.id), old);
+  assert.deepEqual([b.start_date, b.end_date, b.interval_n], ['2026-12-05', null, 2]);
+  assert.deepEqual(dates(b.id), expected(b, '2027-02-05'), '05/12 já tem lançamento na antiga: não nasce de novo');
+  assert.deepEqual(dates(r.id), ['2026-03-05', '2026-05-05', '2026-07-05', '2026-12-05']);
+  await assertStable(t);
+});
+
+// ---------- review do PR #35 ----------
+
+const fieldErr = (field, re) => (e) => { assert.equal(e.field, field, e.message); assert.match(e.message, re); return true; };
+const ruleOps = async (id) => (await db.nextOps(100000)).filter((o) => o.kind === 'recurrence' && o.id === id).length;
+
+test('#33 B1: novo dia antes do "a partir de" com pendente no meio é recusado no campo; nada é gravado', async (t) => {
+  clock(t);
+  const r = await monthly();
+  const q = await db.pending();
+  const before = JSON.stringify(occ(r.id));
+  // 1) novo dia 10/12 e "a partir de" 05/03/2027: dezembro ficaria com dois lançamentos e o valor novo valeria desde dezembro
+  // 2) "a partir de" 05/12 e novo dia 01/09 (passado): as atrasadas de set/out/nov seriam trocadas
+  // 3) o novo dia cai em cima de uma pendente anterior ao "a partir de"
+  //    (passado com "a partir de" futuro: desde o re-review a recusa é a de "hoje em diante", que vem antes)
+  for (const [from, start, re] of [['2027-03-05', '2026-12-10', /pendente/], ['2026-12-05', '2026-09-01', /hoje em diante/], ['2027-03-05', '2027-02-05', /pendente/]]) {
+    const ch = { start_date: start, amount_cents: 99900 };
+    assert.throws(() => A.scheduleImpact(r.id, from, ch), fieldErr('start', re));
+    await assert.rejects(A.editRule(r.id, from, ch), fieldErr('start', re));
+  }
+  assert.equal(await db.pending(), q);
+  assert.equal(JSON.stringify(occ(r.id)), before);
+  assert.deepEqual([app.recurrences.length, rule(r.id).amount_cents, rule(r.id).end_date], [1, 10000, null]);
+
+  // legítimo: dia 5 → dia 1 a partir de março (não há pendente entre 01/03 e 05/03); as anteriores, atrasadas inclusive, ficam
+  const kept = occ(r.id).filter((x) => x.date < '2027-03-05');
+  await A.editRule(r.id, '2027-03-05', { start_date: '2027-03-01', amount_cents: 99900 });
+  const nr = other(r.id);
+  assert.deepEqual(occ(r.id), kept);
+  assert.deepEqual([rule(r.id).end_date, rule(r.id).amount_cents, nr.start_date, nr.amount_cents], ['2027-02-28', 10000, '2027-03-01', 99900]);
+  assert.deepEqual(dates(nr.id), expected(nr, '2027-03-01'));
+  await assertStable(t);
+});
+
+test('#33 B2: novo dia mais tarde numa data do ritmo atual vale (pula os meses); regra do dia 31 com 28/02', async (t) => {
+  clock(t);
+  const r = await monthly();
+  const kept = occ(r.id).filter((x) => x.date < '2026-12-05');
+  assert.deepEqual(A.scheduleImpact(r.id, '2026-12-05', { start_date: '2027-03-05' }), { rhythm: true, gone: 12, edited: 0, paid: 0, similar: null });
+  await A.editRule(r.id, '2026-12-05', { start_date: '2027-03-05' });
+  const nr = other(r.id);
+  assert.deepEqual(occ(r.id), kept, 'atrasadas intactas; dezembro, janeiro e fevereiro saem');
+  assert.equal(rule(r.id).end_date, '2026-12-04');
+  assert.deepEqual(dates(nr.id), expected(nr, '2027-03-05'));
+  assert.equal(dates(nr.id)[0], '2027-03-05');
+
+  // a data que já é a próxima da repetição, no mesmo dia: não há o que mudar, e nada é gravado
+  const q = await db.pending();
+  assert.equal(A.scheduleImpact(nr.id, '2027-03-05', { start_date: '2027-03-05' }), null);
+  await A.editRule(nr.id, '2027-03-05', { start_date: '2027-03-05' });
+  assert.equal(await db.pending(), q);
+
+  // dia 31: 28/02 é data do ritmo (31 encolhe), mas escolhê-la muda a sequência
+  const s = await seed({ start_date: '2026-08-31' });
+  await A.editRule(s.id, '2026-11-30', { start_date: '2027-02-28' });
+  const ns = other(r.id, nr.id, s.id);
+  assert.deepEqual(dates(s.id), ['2026-08-31', '2026-09-30', '2026-10-31']);
+  assert.deepEqual(dates(ns.id).slice(0, 3), ['2027-02-28', '2027-03-28', '2027-04-28']);
+  // mesmo quando 28/02 é também o "a partir de": o dia passa a ser 28 (antes voltava para 31 em março)
+  const u = await seed({ start_date: '2026-08-31' });
+  await A.editRule(u.id, '2027-02-28', { start_date: '2027-02-28' });
+  const nu = other(r.id, nr.id, s.id, ns.id, u.id);
+  assert.deepEqual([rule(u.id).end_date, dates(u.id).at(-1)], ['2027-02-27', '2027-01-31']);
+  assert.deepEqual(dates(nu.id).slice(0, 3), ['2027-02-28', '2027-03-28', '2027-04-28']);
+  await assertStable(t);
+});
+
+test('#33 novo dia vazio mantém o dia, mesmo com "a partir de" fora do ritmo; erros de data vão no campo', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await assert.rejects(A.editRule(r.id, '2027-03-10', { interval_n: 2, end_date: '2027-04-01' }), fieldErr('end', /data final/));
+  await assert.rejects(A.editRule(r.id, '2026-12-05', { end_date: '2026-11-20' }), fieldErr('end', /antes de hoje/));
+  await assert.rejects(A.editRule(r.id, '2026-12-05', { end_date: '2026-08-01' }), fieldErr('end', /antes de hoje/));
+  await assert.rejects(A.editRule(r.id, '2026-12-05', { start_date: '2027-02-30' }), fieldErr('start', /Data inválida/));
+  await A.editRule(r.id, '2027-03-10', { interval_n: 2 });
+  const nr = other(r.id);
+  assert.deepEqual([rule(r.id).end_date, dates(r.id).at(-1)], ['2027-03-09', '2027-03-05']);
+  assert.deepEqual([nr.start_date, nr.interval_n], ['2027-04-05', 2]);
+  assert.deepEqual(dates(nr.id), ['2027-04-05', '2027-06-05', '2027-08-05', '2027-10-05']);
+  await assertStable(t);
+});
+
+test('#33 mudar no lugar com datas que coincidem (intervalo 1 → 2 → 1): exclusões vão antes dos novos na fila', async (t) => {
+  clock(t);
+  const r = await seed({ start_date: '2026-12-05' });
+  await A.editRule(r.id, '2026-12-05', { interval_n: 2 });
+  await A.editRule(r.id, '2026-12-05', { interval_n: 1 });
+  assert.equal(app.recurrences.length, 1);
+  assert.deepEqual(dates(r.id), expected(rule(r.id), '2026-12-05'));
+  assert.equal(dates(r.id).length, 12);
+  await assertServerAccepts();
+  await assertStable(t);
+});
+
+test('#33 guardas: fim da antiga não passa da data final que já tinha; pendente na data final fica; data movida à mão conta; encerrada recusa', async (t) => {
+  clock(t);
+  const r = await monthly({ end_date: '2027-03-31' });
+  await A.editRule(r.id, '2027-06-05', { frequency: 'weekly', end_date: null }); // "a partir de" depois da data final
+  const w = other(r.id);
+  assert.equal(rule(r.id).end_date, '2027-03-31', 'a antiga não ganha meses que nunca teve');
+  assert.deepEqual(dates(r.id), expected(r, '2026-08-05', '2027-03-31'));
+  assert.deepEqual(dates(w.id), expected(w, '2027-06-05'));
+  await assertStable(t);
+
+  const s = await monthly({ description: 'Internet' });
+  await A.saveTx(tx(s.id, '2027-02-05').id, { date: '2027-02-07' }); // só a data, movida à mão
+  assert.deepEqual(A.scheduleImpact(s.id, '2026-12-05', { end_date: '2027-03-05' }), { rhythm: false, gone: 8, edited: 0, paid: 0, similar: null });
+  assert.deepEqual(A.scheduleImpact(s.id, '2026-12-05', { end_date: '2027-01-31' }), { rhythm: false, gone: 10, edited: 1, paid: 0, similar: null });
+  await A.editRule(s.id, '2026-12-05', { end_date: '2027-03-05' });
+  assert.equal(dates(s.id).at(-1), '2027-03-05', 'a pendente exatamente na data final fica');
+  await assertStable(t);
+
+  const e = await monthly({ description: 'Academia' });
+  await A.endRecurrence(e.id);
+  const past = await seed({ start_date: '2026-03-05', end_date: '2026-09-30', description: 'Curso' }); // ativa, mas a data final já passou
+  const off = await monthly({ description: 'Seguro' });
+  await A.deleteRecurring(tx(off.id, '2026-12-05'), 'all'); // desativada, sem data final
+  assert.deepEqual([rule(off.id).active, rule(off.id).end_date], [false, null]);
+  const q = await db.pending();
+  for (const id of [e.id, off.id]) {
+    for (const ch of [{ frequency: 'weekly' }, { end_date: '2027-12-31' }, { start_date: '2026-12-10' }]) {
+      assert.throws(() => A.scheduleImpact(id, '2026-12-05', ch), /encerrada/);
+      await assert.rejects(A.editRule(id, '2026-12-05', ch), /encerrada/);
+    }
+  }
+  await assert.rejects(A.editRule(past.id, '2026-12-05', { end_date: null }), /encerrada/);
+  assert.equal(await db.pending(), q);
+});
+
+test('#33 efetivada depois do corte: fica como está e é contada para o aviso quando o dia muda', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2026-08-05'), true); // antes do corte: não conta
+  await A.setPaid(tx(r.id, '2027-02-05'), true); // paga adiantado
+  const paid = tx(r.id, '2027-02-05');
+  assert.deepEqual(A.scheduleImpact(r.id, '2026-12-05', { start_date: '2026-12-10' }), { rhythm: true, gone: 11, edited: 0, paid: 1, similar: null });
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: '2027-01-31' }).paid, 0, 'só a data final: nenhuma data nova nasce');
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { start_date: '2027-03-10' }).paid, 0, 'antes do começo da sequência nova: o mês não dobra');
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { interval_n: 2 }).paid, 0, 'na mesma data de uma nova: a nova não nasce');
+  await A.editRule(r.id, '2026-12-05', { start_date: '2026-12-10' });
+  const nr = other(r.id);
+  assert.deepEqual(tx(r.id, '2027-02-05'), paid);
+  assert.ok(dates(nr.id).includes('2027-02-10'), 'limitação conhecida: fevereiro fica com a efetivada e a nova');
+  await assertStable(t);
+});
+
+test('#33 metade antiga de uma repetição dividida: tirar ou adiar a data final aponta a repetição parecida que continua', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.editRule(r.id, '2027-03-05', { frequency: 'weekly', amount_cents: 12000 });
+  const w = other(r.id);
+  assert.equal(rule(r.id).end_date, '2027-03-04');
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: null }).similar.id, w.id);
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: '2027-06-30' }).similar.id, w.id);
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: '2027-01-31' }).similar, null, 'encurtar não duplica nada');
+  assert.equal(A.scheduleImpact(w.id, '2027-03-05', { end_date: '2027-06-30' }).similar, null, 'a nova não tinha data final');
+  // a parecida precisa valer DEPOIS da data final atual desta (04/03/2027)
+  await A.editRule(w.id, '2027-03-05', { end_date: '2027-03-31' });
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: '2027-03-20' }).similar.id, w.id);
+  await A.endRecurrence(w.id);
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: null }).similar, null, 'a outra foi encerrada');
+  await seed({ start_date: '2026-12-05', description: 'Outra coisa' });
+  await seed({ start_date: '2026-12-05', end_date: '2027-03-04' }); // parecida, mas acaba junto: não vale depois da data final desta
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { end_date: null }).similar, null, 'outra descrição não é parecida');
+});
+
+test('#33 Repetir de novo: parecida (mesma descrição, tipo e conta) pede confirmação, mesmo com outro valor/categoria', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.editRule(r.id, '2026-12-05', { start_date: '2026-12-10', amount_cents: 12000, category_id: 'c1' }); // reajuste: dia e valor juntos
+  const nr = other(r.id);
+  assert.equal(A.repeatCheck(r.id, '2026-12-05').id, nr.id, 'a metade antiga encontra a nova, apesar do valor e da categoria');
+  const q = await db.pending();
+  const n = await ruleOps(r.id);
+  await assert.rejects(A.repeatAgain(r.id, '2026-12-05'), /parecida/);
+  assert.equal(await db.pending(), q, 'sem confirmação nada é gravado');
+  await A.repeatAgain(r.id, '2026-12-05', true); // o usuário confirmou
+  const b = other(r.id, nr.id);
+  assert.deepEqual([b.start_date, b.amount_cents, b.end_date], ['2026-12-05', 10000, null]);
+  assert.deepEqual(dates(b.id), expected(b, '2026-12-05'));
+  assert.equal(await ruleOps(r.id), n, 'a encerrada não volta para a fila');
+  await assertStable(t);
+
+  // não é parecida: outra descrição, outro tipo ou outra conta
+  await A.saveAccount(null, { name: 'Outra', type: 'checking', initial_balance_cents: 0 });
+  const acc2 = app.accounts.find((a) => a.name === 'Outra').id;
+  for (const over of [{ description: 'Condomínio' }, { kind: 'income' }, { account_id: acc2 }]) {
+    const x = await seed({ start_date: '2026-12-05', account_id: r.account_id, ...over }); // a conta explícita: com duas, a ordem delas não é fixa
+    await A.endRecurrence(x.id);
+    assert.equal(A.repeatCheck(x.id, '2026-12-05'), null, JSON.stringify(over));
+  }
+  // parecida só enquanto vale na data do recomeço
+  const y = await seed({ start_date: '2026-12-05', description: 'Luz', end_date: '2027-01-31' });
+  const z = await seed({ start_date: '2026-12-05', description: 'Luz' });
+  await A.endRecurrence(z.id);
+  assert.equal(A.repeatCheck(z.id, '2027-01-31').id, y.id, 'vale até a data final, inclusive');
+  assert.equal(A.repeatCheck(z.id, '2027-02-01'), null);
+});
+
+test('#33 Repetir de novo: recusa conta arquivada e recomeço antes de hoje, com o erro no campo', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.endRecurrence(r.id);
+  const q = await db.pending();
+  await assert.rejects(A.repeatAgain(r.id, '2026-11-26'), fieldErr('again', /hoje/));
+  await assert.rejects(A.repeatAgain(r.id, '1990-01-01'), fieldErr('again', /hoje/));
+  await assert.rejects(A.repeatAgain(r.id, '2027-02-30'), fieldErr('again', /Data inválida/));
+  assert.throws(() => A.repeatCheck(r.id, '2026-11-26'), fieldErr('again', /hoje/));
+  assert.equal(await db.pending(), q);
+  const acc = app.accounts[0];
+  await A.saveAccount(acc.id, { ...acc, archived: true });
+  const q2 = await db.pending();
+  await assert.rejects(A.repeatAgain(r.id, '2026-12-05'), /arquivada.*Contas/);
+  await assert.rejects(A.repeatAgain(r.id, '2026-12-05', true), /arquivada/, 'confirmar não passa por cima');
+  assert.equal(await db.pending(), q2);
+  await A.saveAccount(acc.id, { ...acc, archived: false });
+  await A.repeatAgain(r.id, '2026-11-27'); // hoje vale
+  assert.equal(other(r.id).start_date, '2026-11-27');
+  await assertStable(t);
+});
+
+// ---------- re-review do PR #35 ----------
+
+test('#33 B3: novo dia antes do início da metade nova de uma repetição dividida é recusado, apontando a outra metade', async (t) => {
+  clock(t);
+  const r = await monthly();
+  await A.editRule(r.id, '2027-03-05', { start_date: '2027-03-10' }); // etapa 1: antiga até 04/03 (pendentes 05/12, 05/01, 05/02), nova desde 10/03
+  const nr = other(r.id);
+  assert.deepEqual([rule(r.id).end_date, nr.start_date, dates(r.id).slice(-3)], ['2027-03-04', '2027-03-10', ['2026-12-05', '2027-01-05', '2027-02-05']]);
+  const q = await db.pending();
+  const before = JSON.stringify(app.transactions);
+  // etapa 2, na nova: 10/12 dobraria dezembro, janeiro e fevereiro; 05/12 poria duas pendentes na mesma data.
+  // O último par é o mesmo defeito por outro caminho: "a partir de" antes do início da nova, com o novo dia depois dele.
+  for (const [from, start] of [['2027-03-10', '2026-12-10'], ['2027-03-10', '2026-12-05'], ['2026-12-05', '2026-12-10']]) {
+    assert.throws(() => A.scheduleImpact(nr.id, from, { start_date: start }), fieldErr('start', /repetição que vai até 04\/03\/2027/), `${from} ${start}`);
+    await assert.rejects(A.editRule(nr.id, from, { start_date: start, amount_cents: 99900 }), fieldErr('start', /repetição que vai até 04\/03\/2027/));
+  }
+  assert.equal(await db.pending(), q, 'nada é gravado');
+  assert.equal(JSON.stringify(app.transactions), before);
+  assert.deepEqual([app.recurrences.length, rule(nr.id).start_date, rule(nr.id).amount_cents], [2, '2027-03-10', 10000]);
+
+  // legítimo: adiantar a nova para 06/03 (a antiga não tem pendente de 06/03 a 10/03)
+  await A.editRule(nr.id, '2027-03-10', { start_date: '2027-03-06' });
+  assert.deepEqual([app.recurrences.length, rule(nr.id).start_date, dates(nr.id)[0]], [2, '2027-03-06', '2027-03-06']);
+  assert.throws(() => A.scheduleImpact(nr.id, '2027-03-06', { start_date: '2026-12-10' }), fieldErr('start', /vai até 04\/03\/2027/), 'e continua recusando depois disso');
+  await assertStable(t);
+
+  // não travam: outra de mesmo nome SEM data final (são duas contas de verdade), outra descrição com data final,
+  // e parecida com data final cujo pendente cai no próprio início desta (fora do intervalo)
+  const a = await seed({ start_date: '2027-01-05', description: 'Internet' });
+  await seed({ start_date: '2026-12-20', description: 'Internet' });
+  await seed({ start_date: '2026-12-20', description: 'Telefone', end_date: '2027-06-30' });
+  await seed({ start_date: '2027-01-05', description: 'Internet', end_date: '2027-06-30' });
+  await seed({ start_date: '2027-01-15', description: 'Internet', end_date: '2027-06-30' }); // pendente em 15/01, data que a nova sequência também tem
+  await A.editRule(a.id, '2027-01-05', { start_date: '2026-12-15' });
+  assert.equal(rule(a.id).start_date, '2026-12-15');
+  assert.deepEqual(dates(a.id), expected(rule(a.id), '2026-12-15'), 'pendentes de outra repetição não ocupam data');
+  await assertStable(t);
+
+  // a outra metade só tem EFETIVADAS antes do início da nova: não trava, e elas entram no aviso
+  const p = await seed({ start_date: '2026-12-05', description: 'Gás' });
+  for (const d of ['2026-12-05', '2027-01-05', '2027-02-05']) await A.setPaid(tx(p.id, d), true);
+  await A.editRule(p.id, '2027-03-05', { start_date: '2027-03-10' });
+  const np = app.recurrences.find((x) => x.description === 'Gás' && x.id !== p.id);
+  assert.deepEqual([rule(p.id).end_date, dates(p.id), np.start_date], ['2027-03-04', ['2026-12-05', '2027-01-05', '2027-02-05'], '2027-03-10']);
+  assert.deepEqual(A.scheduleImpact(np.id, '2027-03-10', { start_date: '2026-12-10' }), { rhythm: true, gone: 9, edited: 0, paid: 2, similar: null }); // 05/12 fica antes do começo da sequência nova: não conta
+});
+
+test('#33 efetivada adiantada que ficou numa repetição parecida já encerrada: a data não nasce de novo e conta no aviso', async (t) => {
+  clock(t);
+  const r = await seed({ start_date: '2026-12-05' });
+  await A.setPaid(tx(r.id, '2027-11-05'), true); // paga adiantado
+  const paid = tx(r.id, '2027-11-05');
+  assert.equal(A.scheduleImpact(r.id, '2026-12-05', { interval_n: 2 }).paid, 1);
+  await A.editRule(r.id, '2026-12-05', { interval_n: 2 }); // a original encerra e guarda a efetivada
+  const b = other(r.id);
+  assert.deepEqual([rule(r.id).active, dates(r.id), dates(b.id).at(-1)], [false, ['2027-11-05'], '2027-10-05']);
+  // na nova, de volta a "todo mês" a partir de 05/10/2027: 05/11/2027 já tem a efetivada
+  assert.deepEqual(A.scheduleImpact(b.id, '2027-10-05', { interval_n: 1 }), { rhythm: true, gone: 1, edited: 0, paid: 0, similar: null });
+  assert.equal(A.scheduleImpact(b.id, '2027-10-05', { frequency: 'weekly', interval_n: 1 }).paid, 1, 'fora das datas novas: entra no aviso');
+  await A.editRule(b.id, '2027-10-05', { interval_n: 1 });
+  const m = other(r.id, b.id);
+  assert.deepEqual(dates(m.id), ['2027-10-05'], '05/11/2027 não nasce pendente ao lado da efetivada');
+  assert.deepEqual(app.transactions.filter((x) => x.date === '2027-11-05'), [paid]);
+  await assertStable(t);
+
+  // o mesmo ao alongar a data final: a efetivada ficou na metade antiga de um "esta e as próximas"
+  const s = await seed({ start_date: '2026-12-05', description: 'Internet' });
+  await A.setPaid(tx(s.id, '2027-11-05'), true);
+  await A.editRecurring(tx(s.id, '2027-01-05'), 'following', { amount_cents: 15000 });
+  const n = app.recurrences.find((x) => x.description === 'Internet' && x.id !== s.id);
+  await A.editRule(n.id, '2027-01-05', { end_date: '2027-08-31' });
+  await A.editRule(n.id, '2027-01-05', { end_date: null });
+  assert.deepEqual(dates(n.id).slice(-2), ['2027-09-05', '2027-10-05'], '05/11/2027 segue só com a efetivada');
+  assert.deepEqual(dates(s.id), ['2026-12-05', '2027-11-05']);
+  await assertStable(t);
+
+  // encerrada sem data final (todas as pendentes excluídas) com uma efetivada adiantada: a data dela também está ocupada
+  const g = await seed({ start_date: '2026-12-05', description: 'Gás' });
+  await A.setPaid(tx(g.id, '2027-01-05'), true);
+  await A.deleteRecurring(tx(g.id, '2026-12-05'), 'all');
+  assert.deepEqual([rule(g.id).active, rule(g.id).end_date, dates(g.id)], [false, null, ['2027-01-05']]);
+  const h = await seed({ start_date: '2026-12-10', description: 'Gás' });
+  await A.editRule(h.id, '2026-12-10', { start_date: '2026-12-05' });
+  assert.deepEqual(dates(h.id).slice(0, 2), ['2026-12-05', '2027-02-05']);
+  // já a efetivada de outra de mesmo nome que segue valendo sem data final (duas contas de verdade) não ocupa nada
+  const i = await seed({ start_date: '2026-12-05', description: 'Água' });
+  const j = await seed({ start_date: '2026-12-05', description: 'Água' });
+  await A.setPaid(tx(i.id, '2027-02-05'), true);
+  await A.editRule(j.id, '2026-12-05', { interval_n: 2 });
+  assert.deepEqual(dates(j.id).slice(0, 2), ['2026-12-05', '2027-02-05']);
+  await assertStable(t);
+});
+
+test('#33 novo dia no passado: recusado no campo quando o "a partir de" é de hoje em diante; a partir de uma atrasada, nunca antes dela', async (t) => {
+  clock(t);
+  const d = await seed({ start_date: '2026-11-27', frequency: 'daily', description: 'Café' }); // diária criada hoje
+  const r = await monthly();
+  const q = await db.pending();
+  for (const start of ['2026-11-26', '2026-01-01', '1990-01-01', '1900-01-01']) {
+    assert.throws(() => A.scheduleImpact(d.id, '2026-11-27', { start_date: start }), fieldErr('start', /hoje em diante/), start);
+    await assert.rejects(A.editRule(d.id, '2026-11-27', { start_date: start }), fieldErr('start', /hoje em diante/));
+  }
+  // "a partir de" numa atrasada (05/09): o novo dia não pode ser antes dela; nem antes do início, com um "a partir de" bem antigo
+  await assert.rejects(A.editRule(r.id, '2026-09-05', { start_date: '2026-09-01' }), fieldErr('start', /05\/09\/2026 em diante/));
+  await assert.rejects(A.editRule(r.id, '1990-01-01', { start_date: '1990-06-01', frequency: 'daily' }), fieldErr('start', /05\/08\/2026 em diante/));
+  assert.equal(await db.pending(), q, 'nada é gravado');
+  // legítimos: hoje; e, a partir de uma atrasada, um dia depois dela (ainda no passado)
+  await A.editRule(d.id, '2026-11-27', { start_date: '2026-11-27', interval_n: 2 });
+  assert.deepEqual(dates(d.id).slice(0, 2), ['2026-11-27', '2026-11-29']);
+  await A.editRule(r.id, '2026-10-05', { start_date: '2026-10-10' });
+  const nr = other(d.id, r.id);
+  assert.deepEqual([dates(r.id), dates(nr.id).slice(0, 2)], [['2026-08-05', '2026-09-05'], ['2026-10-10', '2026-11-10']]);
+  await assertStable(t);
+});
+
+test('#33 mutações do re-review: efetivada no meio não trava; termina hoje ainda é editável; data final hoje vale; ritmo sem mexer na data final não pergunta', async (t) => {
+  clock(t);
+  // efetivada (e só ela) entre o novo dia e o "a partir de": passa, e conta no aviso
+  const r = await monthly();
+  await A.setPaid(tx(r.id, '2026-12-05'), true);
+  assert.deepEqual(A.scheduleImpact(r.id, '2027-01-05', { start_date: '2026-12-01' }), { rhythm: true, gone: 11, edited: 0, paid: 1, similar: null });
+  await A.editRule(r.id, '2027-01-05', { start_date: '2026-12-01' });
+  const nr = other(r.id);
+  assert.deepEqual([dates(r.id, 'paid'), dates(nr.id).slice(0, 2)], [['2026-12-05'], ['2026-12-01', '2027-01-01']]);
+  await assertStable(t);
+
+  // termina hoje: ainda não está encerrada
+  const e = await monthly({ description: 'Curso', end_date: '2026-11-27' });
+  await A.editRule(e.id, '2026-12-05', { end_date: '2027-01-31' });
+  assert.deepEqual([rule(e.id).end_date, dates(e.id).slice(-2)], ['2027-01-31', ['2026-12-05', '2027-01-05']]);
+
+  // data final nova = hoje: aceita (saem as de amanhã em diante)
+  const f = await monthly({ description: 'Seguro' });
+  await A.editRule(f.id, '2026-12-05', { end_date: '2026-11-27' });
+  assert.deepEqual([rule(f.id).end_date, dates(f.id)], ['2026-11-27', ['2026-08-05', '2026-09-05', '2026-10-05', '2026-11-05']]);
+  await assertStable(t);
+
+  // metade antiga com parecida valendo depois: mudar o ritmo sem mexer na data final não pede a confirmação da parecida
+  const g = await monthly({ description: 'Luz' });
+  await A.editRule(g.id, '2027-03-05', { frequency: 'weekly' });
+  assert.equal(rule(g.id).end_date, '2027-03-04');
+  assert.equal(A.scheduleImpact(g.id, '2026-12-05', { interval_n: 2 }).similar, null);
+  assert.equal(A.scheduleImpact(g.id, '2026-12-05', { interval_n: 2, end_date: '2027-03-04' }).similar, null, 'a tela manda a data final que já estava');
+  assert.ok(A.scheduleImpact(g.id, '2026-12-05', { interval_n: 2, end_date: '2027-03-05' }).similar, 'um dia mais longe já pergunta');
+});
+
+test('#33 data no limite de 1900..2200: mensagem do campo, nunca o erro cru', async (t) => {
+  clock(t);
+  const r = await monthly();
+  const q = await db.pending();
+  const friendly = (field) => (e) => { assert.equal(e.field, field, e.message); assert.doesNotMatch(e.message, /fora do intervalo/); assert.match(e.message, /1900 e 2200/); return true; };
+  assert.throws(() => A.scheduleImpact(r.id, '1900-01-01', { frequency: 'weekly' }), friendly('from'));
+  await assert.rejects(A.editRule(r.id, '1900-01-01', { frequency: 'weekly' }), friendly('from'));
+  assert.equal(await db.pending(), q);
 });
