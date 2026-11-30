@@ -102,8 +102,13 @@ func TestSyncCopiaAntigaNaoReabreRegraEncerrada(t *testing.T) {
 			wantStatus(t, e.push("", occ("tx-b5", "2027-06-10", nil), upsert("recurrence", "rec1", rec(m{"generated_until": "2026-12-10"}))), "conflict", "ok")
 			e.wantRule("app sem cursor", end, active, "2027-05-10")
 
-			// ocorrência dentro do que a regra cobria continua entrando (servidor restaurado, reenvio da cópia local)
-			wantStatus(t, e.pushAt(b, occ("tx-b6", "2026-05-10", nil)), "ok")
+			// ocorrência até a data final continua entrando (servidor restaurado, reenvio da cópia local), inclusive no
+			// próprio dia do fim; regra desativada sem data final ("excluir todas") não tem pendente a receber
+			in := "ok"
+			if end == nil {
+				in = "conflict"
+			}
+			wantStatus(t, e.pushAt(b, occ("tx-b6", "2026-05-10", nil), occ("tx-b7", "2026-06-30", nil), occ("tx-b8", "2026-07-01", nil)), in, in, "conflict")
 		})
 	}
 }
@@ -169,5 +174,65 @@ func TestSyncCopiaAntigaInconciliavelNaoGravaRegraInvalida(t *testing.T) {
 	wantStatus(t, e.pushAt(b, upsert("recurrence", "rec1", rec(m{"start_date": "2026-08-10", "description": "cópia de B"}))), "ok")
 	if r, _ := e.doc("rec1"); r["start_date"] != "2026-01-10" || r["end_date"] != "2026-06-30" || r["description"] != "Aluguel" {
 		t.Errorf("regra = %v", r)
+	}
+}
+
+// B1 do review do PR #36: o aparelho A quase sempre estendeu a regra antes de "excluir todas", então o
+// `generated_until` gravado é maior que o de B. O que B gera entre os dois não pode entrar, em qualquer ordem do lote.
+func TestSyncCopiaAntigaNaoGeraEmRegraExcluidaQueFoiEstendida(t *testing.T) {
+	for name, ruleFirst := range map[string]bool{"ocorrências antes da regra": false, "regra antes das ocorrências": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			b := seedRule(e)
+			// A, em dia: estende (fev/2027) e depois faz "excluir todas" (apaga as pendentes, active:false, sem end_date)
+			_, a := e.doc("rec1")
+			wantStatus(t, e.pushAt(a, occ("tx-a-fev", "2027-02-10", nil), upsert("recurrence", "rec1", rec(m{"generated_until": "2027-02-10"}))), "ok", "ok")
+			_, a = e.doc("rec1")
+			wantStatus(t, e.pushAt(a, op("transaction", "tx-a-fev", "delete", nil),
+				upsert("recurrence", "rec1", rec(m{"generated_until": "2027-02-10", "active": false}))), "ok", "ok")
+
+			rule := upsert("recurrence", "rec1", rec(m{"generated_until": "2027-04-10"}))
+			occs := []m{occ("tx-b-fev", "2027-02-10", nil), occ("tx-b-mar", "2027-03-10", nil), occ("tx-b-abr", "2027-04-10", nil)}
+			if ruleFirst {
+				wantStatus(t, e.pushAt(b, append([]m{rule}, occs...)...), "ok", "conflict", "conflict", "conflict")
+			} else {
+				wantStatus(t, e.pushAt(b, append(occs, rule)...), "conflict", "conflict", "conflict", "ok")
+			}
+			e.wantRule("regra excluída", nil, false, "2027-04-10")
+			for _, id := range []string{"tx-b-fev", "tx-b-mar", "tx-b-abr"} {
+				if d, _ := e.doc(id); d != nil {
+					t.Errorf("%s entrou numa repetição excluída: %v", id, d)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncCopiaAntigaNaoAdiaDataFinal(t *testing.T) {
+	e := newEnv(t)
+	b := seedRule(e)
+	_, a := e.doc("rec1")
+	wantStatus(t, e.pushAt(a, upsert("recurrence", "rec1", rec(m{"end_date": "2026-06-30"}))), "ok")
+	wantStatus(t, e.pushAt(b, upsert("recurrence", "rec1", rec(m{"end_date": "2026-12-31"}))), "ok")
+	e.wantRule("adiar por cópia antiga", "2026-06-30", true, "2027-01-10")
+	// antecipar é mais restritivo: vale
+	wantStatus(t, e.pushAt(b, upsert("recurrence", "rec1", rec(m{"end_date": "2026-03-31"}))), "ok")
+	e.wantRule("antecipar por cópia antiga", "2026-03-31", true, "2027-01-10")
+}
+
+func TestSyncCopiaAntigaEditaLancamentoQueJaExiste(t *testing.T) {
+	for name, ended := range map[string]m{"end_date": {"end_date": "2026-06-30"}, "active:false": {"active": false}} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			seedRule(e)
+			wantStatus(t, e.push("", occ("tx-jul", "2026-07-10", nil)), "ok")
+			_, b := e.doc("rec1")
+			wantStatus(t, e.pushAt(b, upsert("recurrence", "rec1", rec(ended))), "ok") // A encerra e deixa a pendente de julho
+			// B, sem ter lido o encerramento, edita a pendente que já existia além do fim: UPDATE nunca é barrado
+			wantStatus(t, e.pushAt(b, occ("tx-jul", "2026-07-10", m{"amount_cents": 4321})), "ok")
+			if d, _ := e.doc("tx-jul"); d == nil || d["amount_cents"] != float64(4321) {
+				t.Errorf("edição de lançamento existente foi barrada: %v", d)
+			}
+		})
 	}
 }
