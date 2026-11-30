@@ -20,7 +20,10 @@ let pullRev = 0;
 let srv = null; // servidor falso com estado (testes de dois aparelhos); null = respostas fixas
 globalThis.fetch = async (url, init) => {
   if (!online) throw new TypeError('offline');
-  if (srv) return { ok: true, status: 200, json: async () => srv.handle(url, init) };
+  if (srv) {
+    const body = srv.handle(url, init); // { http: 409|500, … } = resposta de erro
+    return { ok: !body.http, status: body.http ?? 200, json: async () => body };
+  }
   const body = init.method === 'POST'
     ? { results: JSON.parse(init.body).ops.map((o) => ({ op_id: o.op_id, status: 'ok' })) }
     : { changes: [], cursor: 0, more: false, rev: pullRev };
@@ -416,19 +419,26 @@ test('extendRecurrences não regrava regra recusada (senão o push a recriaria t
 // Servidor falso com estado: documento inteiro (o último vence), rev crescente, tombstone e o índice único de ocorrências.
 // `protect` liga as duas regras do servidor real para regra que mudou depois do cursor do push (store/sync.go):
 // a regra não é reaberta e ocorrência pendente nova além do encerramento volta `conflict`. Sem ela é o servidor antigo.
+// ATENÇÃO: isto é uma REIMPLEMENTAÇÃO em JS da regra do servidor, não o servidor. A fonte da verdade é
+// `staleRule`/`pastEnd` em backend/internal/store/sync.go, testada em backend/internal/api/stale_test.go; ao mudar a
+// regra lá, mude aqui também (os testes daqui provam o comportamento do app, não o do servidor).
 function fakeServer(protect) {
-  const s = { rev: 0, rows: new Map(), ops: [] };
+  const s = { rev: 0, gcRev: 0, rows: new Map(), ops: [] }; // gcRev: marco do GC (cursor menor que ele recebe 409 resync)
+  const resync = { http: 409, error: 'aparelho muito tempo sem sincronizar', resync: true };
   const row = (kind, id) => s.rows.get(kind + '/' + id);
   s.put = (kind, id, data) => s.rows.set(kind + '/' + id, { kind, id, rev: ++s.rev, deleted: false, data });
   s.del = (kind, id) => s.rows.set(kind + '/' + id, { kind, id, rev: ++s.rev, deleted: true, data: {} });
   s.live = (kind) => [...s.rows.values()].filter((r) => r.kind === kind && !r.deleted).map((r) => ({ id: r.id, ...r.data })).sort((a, b) => a.id.localeCompare(b.id));
   s.handle = (url, init) => {
     if (init.method !== 'POST') {
-      const since = Number(new URL(url, 'http://x').searchParams.get('since'));
+      const q = new URL(url, 'http://x').searchParams;
+      const since = Number(q.get('since'));
+      if (since < s.gcRev && q.get('full') !== '1') return resync;
       const changes = [...s.rows.values()].filter((r) => r.rev > since).sort((a, b) => a.rev - b.rev);
       return { changes, cursor: changes.at(-1)?.rev ?? since, more: false, rev: s.rev };
     }
     const { ops, cursor = 0 } = JSON.parse(init.body);
+    if (cursor < s.gcRev) return resync;
     const verdict = new Map(); // decidido no 1º contato do lote com a regra: o próprio lote não a "atualiza"
     const stale = (id, rev) => protect && (verdict.has(id) ? verdict : verdict.set(id, rev > cursor)).get(id);
     const min = (a, b) => (a && b ? (a < b ? a : b) : a ?? b);
@@ -447,7 +457,7 @@ function fakeServer(protect) {
       if (op.kind === 'transaction' && !old && data.recurrence_id) {
         const r = row('recurrence', data.recurrence_id);
         const c = r.data;
-        if (data.status === 'pending' && stale(r.id, r.rev) && ((c.end_date && data.date > c.end_date) || (!c.active && c.generated_until && data.date > c.generated_until))) return res('conflict');
+        if (data.status === 'pending' && stale(r.id, r.rev) && (c.end_date ? data.date > c.end_date : !c.active)) return res('conflict');
         if (s.live('transaction').some((t) => t.recurrence_id === data.recurrence_id && t.date === data.date)) return res('conflict');
       }
       s.put(op.kind, op.id, data);
@@ -474,13 +484,16 @@ async function settle() {
  * Depois A, no servidor, encerrou a regra r1:
  *  following  "excluir esta e as próximas": r1 ganha end_date e as pendentes seguintes saem
  *  all        "excluir todas": r1 fica active:false e todas as pendentes saem
+ *  allExt     o mesmo, mas A abriu o app hoje e estendeu r1 até o horizonte antes de excluir (é o caso comum: o
+ *             `generated_until` do servidor fica à frente do de B)
+ *  none       ninguém encerrou nada (B só ficou parado)
  *  split      "editar esta e as próximas": r1 ganha end_date e as pendentes seguintes passam para a regra nova r2,
  *             que já gerou até o horizonte de hoje (as mesmas datas que a cópia antiga de B geraria em r1)
  */
 async function twoDevices(protect, ending) {
   srv = fakeServer(protect);
   const today = todayISO();
-  const genOld = addMonths(today, 10); // horizonte de B na última abertura
+  const genOld = addMonths(today, ending === 'none' ? 8 : 10); // horizonte de B na última abertura
   srv.put('account', 'acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0, archived: false });
   const m = materialize({ ...RULE, id: 'r1' }, genOld, uuidv7);
   const r1 = { ...RULE, generated_until: m.generated_until };
@@ -492,8 +505,10 @@ async function twoDevices(protect, ending) {
   await db.applyChanges([...srv.rows.values()], srv.rev);
 
   const end = addDays(today, -40);
-  const after = srv.live('transaction').filter((t) => t.status === 'pending' && (ending === 'all' || t.date > end));
-  if (ending === 'all') srv.put('recurrence', 'r1', { ...r1, active: false });
+  if (ending === 'none') return { genOld, end, txs: srv.live('transaction'), recs: srv.live('recurrence') };
+  const all = ending === 'all' || ending === 'allExt';
+  const after = srv.live('transaction').filter((t) => t.status === 'pending' && (all || t.date > end));
+  if (all) srv.put('recurrence', 'r1', { ...r1, active: false, generated_until: ending === 'allExt' ? horizon(today) : r1.generated_until });
   else srv.put('recurrence', 'r1', { ...r1, end_date: end });
   if (ending === 'split') {
     const more = materialize({ ...RULE, id: 'r2', amount_cents: 20000, generated_until: genOld }, horizon(today), uuidv7);
@@ -513,7 +528,7 @@ const noDuplicates = () => {
   }
 };
 
-for (const ending of ['following', 'all', 'split']) {
+for (const ending of ['following', 'all', 'allExt', 'split']) {
   test(`#29 com rede (${ending}): a cópia antiga não estende antes do 1º pull; o encerramento feito em outro aparelho fica`, async () => {
     const was = await twoDevices(false, ending); // servidor antigo, sem proteção: a correção é só do app
     online = true;
@@ -527,30 +542,109 @@ for (const ending of ['following', 'all', 'split']) {
     noDuplicates();
   });
 
-  test(`#29 sem rede (${ending}): B estende offline e sincroniza depois; o servidor mantém o encerramento e não sobram duplicatas`, async () => {
-    const was = await twoDevices(true, ending);
-    await A.init({ id: 'u1', email: 'a@x.com' });
-    await settle(); // offline: o app abre e estende com a cópia que tem
-    const extra = occ('r1').filter((t) => t.date > was.genOld);
-    assert.ok(extra.length > 0, 'offline o app segue estendendo');
-    await A.setPaid(extra[0], true); // o usuário efetivou uma das ocorrências que B gerou
-
-    online = true;
-    await settle();
-    assert.equal(await db.pending(), 0);
-    assert.deepEqual(plain(app.rejected), [], 'nada vira "recusado" no aparelho antigo');
-    const r1 = srv.live('recurrence')[0];
-    assert.deepEqual([r1.end_date, r1.active], [was.recs[0].end_date, was.recs[0].active], 'o encerramento não foi desfeito');
-    const paid = { ...extra[0], status: 'paid', paid_at: todayISO() };
-    assert.deepEqual(srv.live('transaction'), plain([...was.txs, paid]), 'só a efetivada entrou; o que A deixou (efetivada, editada, religadas) não mudou');
-    assert.deepEqual(plain(app.transactions), srv.live('transaction'), 'a cópia local ficou igual ao servidor');
-    assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
-    noDuplicates();
-    const n = srv.ops.length;
-    await settle();
-    assert.equal(srv.ops.length, n, 'sem laço: nada é reenviado depois');
-  });
+  test(`#29 sem rede (${ending}): B estende offline e sincroniza depois; o servidor mantém o encerramento e não sobram duplicatas`, () => offlineThenSync(ending));
 }
+
+// O app manda as ocorrências antes da regra, mas o servidor não pode depender disso (com a regra na frente, o
+// `generated_until` gravado sobe para o de B antes de as ocorrências serem julgadas).
+test('#29 sem rede (all, regra antes das ocorrências na fila): as pendentes da cópia antiga não entram', () => offlineThenSync('all', { ruleFirst: true }));
+
+async function offlineThenSync(ending, { ruleFirst = false, gc = false } = {}) {
+  const was = await twoDevices(true, ending);
+  if (gc) srv.gcRev = srv.rev; // o marco do GC passou do cursor de B: push e pull incremental dão 409
+  if (ruleFirst) {
+    const r1 = await db.get('recurrence', 'r1');
+    const m = materialize(r1, horizon(todayISO()), uuidv7);
+    const { id, ...data } = r1;
+    await db.saveMany([{ kind: 'recurrence', id, data: { ...data, generated_until: m.generated_until } }, ...m.txs.map((t) => ({ kind: 'transaction', id: t.id, data: t.data }))]);
+  }
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle(); // offline: o app abre e estende com a cópia que tem
+  const extra = occ('r1').filter((t) => t.date > was.genOld);
+  assert.ok(extra.length > 0, 'offline o app segue estendendo');
+  await A.setPaid(extra[0], true); // o usuário efetivou uma das ocorrências que B gerou
+
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), [], 'nada vira "recusado" no aparelho antigo');
+  const r1 = srv.live('recurrence')[0];
+  assert.deepEqual([r1.end_date, r1.active], [was.recs[0].end_date, was.recs[0].active], 'o encerramento não foi desfeito');
+  const paid = { ...extra[0], status: 'paid', paid_at: todayISO() };
+  assert.deepEqual(srv.live('transaction'), plain([...was.txs, paid]), 'só a efetivada entrou; o que A deixou (efetivada, editada, religadas) não mudou');
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'), 'a cópia local ficou igual ao servidor');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+  const n = srv.ops.length;
+  await settle();
+  assert.equal(srv.ops.length, n, 'sem laço: nada é reenviado depois');
+}
+
+// I1 do review do PR #36: B ficou parado além da retenção do GC (#31). O push dá 409, a cópia local é trocada pela do
+// servidor e a fila sobe com o cursor NOVO: para o servidor B está em dia e a proteção de cópia antiga não atua.
+// Quem segura é o app: a extensão automática feita sobre a cópia trocada sai da fila (db.replaceAll) e é refeita depois.
+for (const ending of ['following', 'all', 'allExt', 'split']) {
+  test(`#29 sem rede + ressincronização 409 (${ending}): a extensão da cópia trocada não reabre a regra`, () => offlineThenSync(ending, { gc: true }));
+}
+
+// B parado além da retenção, sem ninguém ter encerrado nada. `touchRule`: o usuário editou a regra offline.
+async function staleBeyondGc(touchRule) {
+  const was = await twoDevices(true, 'none');
+  srv.put('account', 'acc', srv.rows.get('account/acc').data); // A gravou algo depois do último pull de B…
+  srv.gcRev = srv.rev; // …e o marco do GC passou do cursor de B
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle(); // offline: estende
+  const [paid, edited, ...auto] = occ('r1').filter((t) => t.date > was.genOld);
+  assert.ok(auto.length > 0);
+  await A.setPaid(paid, true);
+  await A.saveTx(edited.id, { notes: 'combinado' }); // edição do usuário numa pendente gerada
+  if (touchRule) { // edição real do usuário na regra (o documento inteiro, já com o `generated_until` da extensão)
+    const { id, ...data } = rule('r1');
+    await sync.save('recurrence', id, { ...data, description: 'Aluguel novo' });
+  }
+  const mark = srv.ops.length;
+
+  online = true;
+  await settle();
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(plain(app.rejected), []);
+  const mine = srv.live('transaction').filter((t) => t.date > was.genOld);
+  for (const [t, status, notes] of [[paid, 'paid', ''], [edited, 'pending', 'combinado']]) {
+    const got = mine.find((x) => x.id === t.id);
+    assert.deepEqual([got?.status, got?.notes], [status, notes], 'o que o usuário tocou chega com o mesmo id');
+  }
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'), 'a cópia local ficou igual ao servidor');
+  assert.deepEqual(plain(app.recurrences), srv.live('recurrence'));
+  noDuplicates();
+  return { was, auto, sent: srv.ops.slice(mark), mine };
+}
+
+test('#29 ressincronização 409 sem encerramento: a extensão automática sai da fila e é refeita sobre a regra do servidor', async () => {
+  const { auto, sent, mine } = await staleBeyondGc(false);
+  const ids = new Set(sent.map((o) => o.id));
+  assert.equal(auto.some((t) => ids.has(t.id)), false, 'as pendentes geradas sobre a cópia trocada não foram enviadas');
+  assert.deepEqual([rule('r1').generated_until, rule('r1').active, rule('r1').end_date], [horizon(todayISO()), true, null]);
+  assert.deepEqual(mine.map((t) => t.date).sort(), [...new Set(mine.map((t) => t.date))].sort(), 'uma por data');
+  assert.equal(mine.length, auto.length + 2, 'a extensão refeita cobre as mesmas datas');
+});
+
+test('#29 ressincronização 409: regra que o usuário editou offline não sai da fila, nem as ocorrências que ela gerou', async () => {
+  const { auto, mine } = await staleBeyondGc(true);
+  assert.equal(rule('r1').description, 'Aluguel novo', 'a edição do usuário chegou');
+  // a regra editada leva o `generated_until` da extensão: se as ocorrências saíssem da fila, ninguém as geraria de novo
+  assert.equal(auto.every((t) => mine.some((x) => x.id === t.id)), true, 'todas as ocorrências da extensão chegaram, com o mesmo id');
+});
+
+test('#29 erro de sincronização que não é falta de rede (500) não estende: a cópia pode estar atrás do servidor', async () => {
+  const was = await twoDevices(true, 'following');
+  srv.handle = () => ({ http: 500, error: 'erro interno' });
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle();
+  assert.match(app.status.error, /erro interno/);
+  assert.equal(occ('r1').filter((t) => t.date > was.genOld).length, 0, 'nada gerado além do horizonte antigo');
+  assert.equal(await db.pending(), 0, 'nada na fila');
+});
 
 test('#29 um aparelho só: criar, encerrar e reabrir a regra seguem valendo com a proteção do servidor', async () => {
   srv = fakeServer(true);

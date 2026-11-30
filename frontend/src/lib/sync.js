@@ -42,8 +42,8 @@ const take = (ops) => {
 // Uma op que sozinha continua dando 400/413 vira "rejected" local, para não travar a fila.
 async function send(ops, g, cursor) {
   try {
-    // seq e create são marcas locais; o cursor prova ao servidor que esta cópia viu todas as exclusões já descartadas
-    const { results } = await api.push(ops.map(({ seq, create, ...op }) => op), cursor);
+    // seq, create e auto são marcas locais; o cursor prova ao servidor que esta cópia viu todas as exclusões já descartadas
+    const { results } = await api.push(ops.map(({ seq, create, auto, ...op }) => op), cursor);
     changed(g);
     return results;
   } catch (e) {
@@ -141,7 +141,8 @@ export function sync() {
       } catch (e) {
         if (!e.resync) throw e;
         // O servidor recusou o push inteiro: esta cópia é mais velha que o GC de tombstones.
-        // Refaz a cópia pelo pull (a fila sobrevive) e só então reenvia.
+        // Refaz a cópia pelo pull (a fila sobrevive, menos a extensão automática de recorrências: ver db.replaceAll)
+        // e só então reenvia.
         await pull(g);
         await round();
       }
