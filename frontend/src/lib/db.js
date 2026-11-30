@@ -98,10 +98,11 @@ async function forgetRejected(meta, items) {
 }
 
 // Várias gravações numa transação só (tudo ou nada). item = {kind,id,data} ou {kind,id,remove:true}.
+// `auto: true` no item = gravação que o app fez sozinho (extensão das recorrências), não o usuário: ver replaceAll.
 export function saveMany(items) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     const rej = (await wrap(s.meta.get('rejected')))?.value ?? [];
-    for (const { kind, id, data, remove: del } of items) {
+    for (const { kind, id, data, remove: del, auto } of items) {
       if (del) {
         s.entities.delete([kind, id]);
         s.outbox.add({ op_id: uuidv7(), kind, id, action: 'delete' });
@@ -110,7 +111,7 @@ export function saveMany(items) {
         // Marca só local (não vai no push); replaceAll usa para não recriar o que foi excluído em outro aparelho.
         const create = !(await wrap(s.entities.get([kind, id]))) || rej.some((r) => r.action === 'upsert' && r.kind === kind && r.id === id);
         s.entities.put({ kind, id, data });
-        s.outbox.add({ op_id: uuidv7(), kind, id, action: 'upsert', data, create });
+        s.outbox.add({ op_id: uuidv7(), kind, id, action: 'upsert', data, create, ...(auto && { auto }) });
       }
     }
     await forgetRejected(s.meta, items);
@@ -186,6 +187,12 @@ export function applyChanges(changes, cursor, g) {
 // MAIS a fila pendente, que não é tocada (como em applyChanges, item na fila não é sobrescrito).
 // Exceção: upsert na fila de um documento que o servidor não tem e que não é criação editaria algo já excluído.
 // Enviá-lo recriaria o documento; ele sai da fila e vira "recusado" (mesmo destino do `gone` no push).
+// Outra exceção (issue #29): a extensão automática das recorrências (marca `auto`) foi feita sobre a cópia que está
+// sendo trocada, e subiria com o cursor NOVO, sem a proteção de cópia antiga do servidor: reabriria uma regra encerrada
+// em outro aparelho. Para regra que o servidor tem, vale a dele: saem da fila a regravação automática e as ocorrências
+// que ela gerou; o app estende de novo depois do sync, sobre a regra do servidor. Nada que o usuário gravou sai: se há
+// na fila qualquer operação não automática da regra, ela e suas ocorrências ficam; ocorrência que o usuário tocou fica.
+// ponytail: fila gravada por versão anterior do app não tem a marca e segue como antes; resolve com a issue #26.
 export function replaceAll(changes, cursor, g) {
   return tx(['entities', 'outbox', 'meta'], 'readwrite', async (s) => {
     checkGen(g);
@@ -196,8 +203,15 @@ export function replaceAll(changes, cursor, g) {
     const queued = new Set();
     const parked = new Set(list.filter((r) => r.action === 'upsert').map(key)); // recusados: a cópia local espera o usuário
     const gone = new Map();
-    for (const op of await wrap(s.outbox.getAll())) {
+    const ops = await wrap(s.outbox.getAll());
+    const manual = new Set(ops.filter((o) => !o.auto).map(key)); // o usuário mexeu neste documento
+    const redo = new Set(ops.filter((o) => o.auto && o.kind === 'recurrence' && !manual.has(key(o)) && alive.has(key(o))).map((o) => o.id));
+    for (const op of ops) {
       const k = key(op);
+      if (op.auto && !manual.has(k) && redo.has(op.kind === 'recurrence' ? op.id : op.data.recurrence_id)) {
+        s.outbox.delete(op.seq);
+        continue;
+      }
       if (op.action === 'delete') alive.delete(k);
       else if (alive.has(k) || op.create) alive.add(k);
       else {
