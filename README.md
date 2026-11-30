@@ -116,4 +116,4 @@ Autenticação: `POST /api/auth/google` troca o ID token do Google por uma sess�
 3. Importação **OFX/CSV**.
 4. Open Finance (Pluggy/Belvo) — só se valer o custo.
 
-Editar o mesmo item em dois aparelhos offline não perde nada em silêncio: a alteração que chega depois vira um aviso em *Mais › Recusados* e a pessoa escolhe (`docs/02-arquitetura-offline.md`, "Conflito por `base_rev`"). Pendências conhecidas: `docs/05-plano-de-entregas.md`.
+Editar o mesmo item em dois aparelhos offline não perde nada em silêncio: a alteração que chega depois vira um aviso em *Mais › Mudou em outro aparelho* e a pessoa escolhe (`docs/02-arquitetura-offline.md`, "Conflito por `base_rev`"). Pendências conhecidas: `docs/05-plano-de-entregas.md`.

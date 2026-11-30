@@ -149,11 +149,29 @@ O que esperar depois de subir:
   documento na cópia local. É um pull maior, uma vez só. Usuário que já teve limpeza de tombstones (`gc_rev > 0`) recebe
   nessa releitura o 409 de sempre e o app troca a cópia local sozinho (a fila pendente é mantida).
 - Até essa releitura terminar, o que for editado sobe sem `base_rev` (último documento vence, como antes).
-- Conflito aparece para a pessoa em *Mais › Recusados pelo servidor*, com "Usar a minha" / "Deixar como está".
+- Conflito aparece para a pessoa em *Mais › Mudou em outro aparelho*, com os valores das duas versões e
+  "Usar a minha" / "Deixar como está". O aviso só sai por um desses botões.
+- As repetições deixam de ser regravadas todo dia: a regra só sobe de `rev` quando nasce ocorrência nova.
 
-Verificação além da seção 3: em dois aparelhos (ou duas abas anônimas) da mesma conta, deixe um offline, edite o mesmo
-lançamento nos dois, sincronize primeiro o que ficou online e depois o outro: o segundo mostra o aviso em Mais e o
-lançamento fica com a versão do primeiro até a pessoa escolher.
+Verificação além da seção 3, em dois aparelhos (ou duas abas anônimas) da mesma conta:
+
+1. **Conflito de verdade**: deixe um offline, edite o mesmo lançamento nos dois, sincronize primeiro o que ficou online
+   e depois o outro: o segundo mostra o aviso em Mais, com os dois valores, e o lançamento fica com a versão do primeiro
+   até a pessoa escolher.
+2. **Repetição estendida no outro aparelho não é conflito** (B1 do review do PR #38): com uma repetição mensal criada,
+   deixe o aparelho A offline e nele edite a repetição (mude o valor de "todas", ou "esta e as próximas", ou "Encerrar
+   repetição"). No aparelho B, abra o app num dia em que nasça a ocorrência seguinte (o dia do mês da repetição, ou
+   depois dele, se o B não abriu desde o mês anterior; para forçar no mesmo dia, adiante a data do B em um mês). Volte a
+   rede do A: **nenhum aviso** em Mais, a mudança vale inteira (a regra e todas as pendentes) e, depois de sincronizar os
+   dois de novo, a ocorrência que o B gerou está com o valor novo (ou saiu, se a repetição foi encerrada ou dividida),
+   sem data em dobro.
+
+**Rollback e nova subida**: enquanto o servidor antigo estiver no ar, o app antigo em cache regrava os documentos que
+tocar **sem** `rev` na cópia local, e a marca de "cópia já carimbada" (`meta.revs`) continua ligada. Depois de subir a
+versão nova outra vez, esses documentos sobem **sem `base_rev`** (último documento vence, sem aviso) até mudarem no
+servidor e voltarem pelo pull com o `rev`. A direção é a segura (nada vira recusado, nada some além do que já sumia
+antes da #26), mas a detecção fica desligada para eles em silêncio. Sobram entradas órfãs em `meta.bases`,
+`meta.basedocs` e `meta.merged` do IndexedDB (o app antigo não as limpa); são inofensivas (`seq` não é reutilizado).
 
 **Rollback: só código (seção 5), sem restaurar backup.** O app novo que ficar em cache recebe 400 no primeiro lote
 (o servidor antigo recusa o campo `base_rev`), reenvia o mesmo lote sem o campo e segue; nada vira "recusado". A fila

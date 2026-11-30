@@ -60,7 +60,7 @@ Resposta `{ results: [{op_id, status, error?, rev?, data?}] }`, com `status`:
 |---|---|---|
 | `ok` | aplicada; `rev` é o do documento depois dela | tira da fila; a cópia local e as próximas operações do documento passam a partir desse `rev` |
 | `dup` | `op_id` já aplicado (reenvio após queda de rede); traz `rev` só se o documento ainda é o que a operação gravou | tira da fila; com `rev`, idem `ok` |
-| `stale` | o documento mudou depois do `base_rev` da operação: **nada é gravado**; `rev` e `data` trazem a versão atual. Só para operação que mandou `base_rev` | tira da fila, passa a mostrar a versão do servidor e guarda a do aparelho num aviso em *Mais › Recusados* para o usuário escolher |
+| `stale` | o documento mudou depois do `base_rev` da operação: **nada é gravado**; `rev` e `data` trazem a versão atual. Só para operação que mandou `base_rev` | tira da fila, passa a mostrar a versão do servidor e guarda a do aparelho num aviso em *Mais › Mudou em outro aparelho* para o usuário escolher. Exceção: repetição que só foi estendida lá é reenviada sozinha (ver "Conflito falso de repetição") |
 | `gone` | item já excluído (exclusão vence edição) | tira da fila; o pull traz o tombstone; **aparece na lista de recusados** ("foi excluído em outro aparelho") |
 | `conflict` | INSERT de ocorrência de recorrência duplicada (outro aparelho já gerou o mesmo dia), ou gerada por cópia antiga além do encerramento da regra (ver "Regra de recorrência escrita por cópia antiga") | descarta a cópia local |
 | `rejected` | inválida (`error`) — formato, referências, cota, limite diário, ou UPDATE que colidiria com outra ocorrência da recorrência | registra para a interface mostrar: contador na barra de status e na aba Mais; o item fica marcado "não enviado" e **fora dos saldos** até ser descartado ou corrigido (salvar de novo) |
@@ -107,19 +107,65 @@ Na 1ª sincronização da versão nova o pull relê desde 0 uma vez para carimba
 - **Isolamento**: a base só é comparada com o documento do próprio usuário; o `stale` só devolve documento dele.
 
 **No app** (`sync.js` `push`, `db.js` `settle`). No `stale`, a cópia local vira a versão do servidor (que entra nos saldos) e a
-versão do aparelho fica guardada no aviso (`conflict: true`, um por documento, sempre a última). Em *Mais › Recusados*:
+versão do aparelho fica guardada no aviso (`conflict: true`, um por documento, sempre a última). A aba *Mais* tem duas
+seções, porque são coisas diferentes: **Mudou em outro aparelho** (conflito: o item segue valendo e **entra** nos saldos) e
+**Recusados pelo servidor** (o item **não entra** nos saldos). A faixa do topo conta os dois separados. No conflito:
 
-- alteração: "mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá", mais os campos em que a versão
-  do aparelho difere. **Usar a minha** regrava o documento inteiro do aparelho sobre a versão atual; **Deixar como está** só
-  tira o aviso.
+- alteração: "mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá", e uma linha por campo
+  diferente com os dois valores formatados ("Valor: a sua R$ 20,00 · a de lá R$ 10,00"; dinheiro, data, nome da conta e
+  da categoria, "efetivado"/"pendente", "ativa"/"encerrada", ritmo por extenso; `lib/conflict.js`). **Usar a minha** regrava
+  o documento inteiro do aparelho sobre a versão atual (inclusive o que foi mudado lá: a lista mostra o que volta atrás);
+  **Deixar como está** descarta a versão do aparelho.
 - exclusão: "mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído". O item volta para a lista.
   **Excluir** refaz a exclusão; **Deixar como está** mantém.
-- Editar o item e salvar também resolve o aviso. Gravação automática não apaga aviso.
+- **O aviso só sai por um dos dois botões.** Ele guarda a única cópia da versão do aparelho, então salvar o item por
+  outra tela (efetivar na lista, editar no formulário) **não** o apaga: a edição nova é gravada e enviada normalmente,
+  sobre a versão que ficou valendo, e o aviso continua lá com a versão antiga do aparelho ("Usar a minha" depois disso
+  regrava essa versão antiga por cima da edição nova; as linhas de diferença mostram). Gravação automática também não apaga.
+- **Repetição cuja ação gravou outros documentos** (`partial` no aviso; a marca vem de `meta.basedocs`, ver abaixo): o
+  aviso diz que a mudança ficou pela metade (os lançamentos mudaram, a repetição não) e o que cada botão faz.
+- **Repetição que o aparelho tinha encerrado ou encurtado** (encerrar, excluir "todas"/"esta e as próximas", "esta e as
+  próximas" na edição, mudar o dia, data final mais cedo): enquanto o aviso espera, este aparelho não estende essa
+  repetição. **Deixar como está** mantém os dados de lá, mas grava o encerramento do aparelho (`closing`: a menor data
+  final, `active` falso se algum dos dois desativou; data final antes do início de lá vira desativada); **Usar a minha**
+  grava a versão do aparelho. Nos dois casos saem junto as pendentes da repetição além do fim (`beyond`): a ação original
+  já tinha tirado ou religado as que existiam, então o que há ali nasceu de uma extensão feita sobre a regra ainda aberta.
+  Sem isso a metade antiga de um "esta e as próximas" ficaria aberta e geraria o mesmo lançamento em dobro todo mês.
 
-**Extensão automática das repetições** (`extendRecurrences`, marca `auto`): a regravação da regra leva a base da regra que foi
+**Extensão automática das repetições** (`extendRecurrences`, marca `auto`): **só regrava a regra quando gera ocorrência**
+(ou, uma vez por regra, quando o horizonte passa da data final: é o que a tela usa para mostrar "encerrada"). Antes
+regravava o `generated_until` todo dia, em todo aparelho que abrisse o app, e subia o `rev` da regra sem ninguém mexer
+nela. Sem ocorrência nova o `generated_until` antigo serve igual: não há data da regra entre ele e o horizonte. Uma mensal
+passa a subir de `rev` uma vez por mês. A regravação leva a base da regra que foi
 **lida** (não a da cópia local na hora de gravar). Se a regra mudou em outro aparelho, ou a cópia local foi trocada entre a
 leitura e a gravação, o servidor responde `stale`, o app descarta a regravação **sem aviso**, fica com a regra do servidor e
 estende de novo depois do sync. Ela não sobrescreve mais descrição, valor, data final nem nenhum outro campo.
+
+**Conflito falso de repetição** (B1 do review do PR #38). Mesmo regravando só quando gera, a extensão de outro aparelho
+sobe o `rev` da regra, e uma edição offline da repetição feita sobre a versão anterior voltaria `stale` sem ninguém ter
+mexido nela. O app resolve sozinho, sem aviso:
+
+- Ao gravar uma edição **do usuário** numa repetição, o app guarda em `meta.basedocs` (`seq → { data, multi }`, fora da
+  operação, como `meta.bases`) o documento sobre o qual ela foi feita. `multi` = a ação gravou outros documentos junto.
+- Se a operação volta `stale` e a versão do servidor **só difere dessa base em `generated_until`** (comparação campo a
+  campo, ausente = `null`), ela **fica na fila** e é reenviada no lote seguinte com `base_rev` = `rev` do servidor e o
+  **maior `generated_until`** (o que o outro aparelho gerou não é gerado de novo). Se a edição mudou o ritmo
+  (`frequency`, `interval_n`, `start_date`), vale o `generated_until` dela: é o da sequência nova. As operações seguintes da
+  mesma repetição (inclusive a extensão automática feita offline) partiram da mesma versão e seguem junto; a cópia local
+  continua sendo a do usuário. **Uma vez só**: a base é apagada no reenvio; se voltar `stale` de novo, é aviso normal.
+- Lançamento novo da mesma repetição recusado como `conflict` no mesmo lote (ex.: a data final foi adiada, mas o servidor
+  ainda tinha a antiga) também fica na fila e vai de novo depois da regra, uma vez.
+- **Completar a ação** (`sweepMerged`, depois da sincronização completa seguinte): o outro aparelho só subiu o `rev` porque
+  gerou ocorrências, que não existiam neste aparelho quando o usuário agiu. São as pendentes da repetição com data depois
+  do `generated_until` da base (guardada em `meta.merged`). Elas recebem o que a ação teria feito: **saem** se ficaram além
+  do fim da repetição (encerrada, data final, metade antiga de "esta e as próximas": a regra nova gera essas datas) ou fora
+  do ritmo novo; senão **ganham os campos que o usuário mudou** na regra (descrição, valor, conta, categoria), como em
+  editar "todas". São gravações `auto`: se alguém mexeu nelas no meio, fica a de lá, sem aviso.
+- **Por que no app e não no servidor**: o servidor não guarda a versão anterior do documento, então só quem editou sabe
+  qual era a base. Decidir lá exigiria mandar a base no push (campo novo, que o servidor anterior recusa, e uma forma
+  canônica do documento igual nos dois lados) ou guardar histórico (migração de schema). No app não muda o protocolo: com o
+  servidor anterior não existe `stale`, e o app anterior nunca o recebe (`staleRule` continua cobrindo quem não manda
+  `base_rev`). `meta.basedocs` e `meta.merged` são ignorados pelo app anterior.
 
 **Compatibilidade**
 
@@ -135,9 +181,21 @@ gravação: rev desconhecido, regra antiga), e um aviso de conflito aparece como
 (a) É por documento inteiro. Editar campos diferentes do mesmo item em dois aparelhos gera aviso, e "Usar a minha" regrava todos
 os campos do aparelho (a lista de campos diferentes fica à vista). Mescla por campo ficou de fora.
 (b) Ações que gravam vários documentos (editar "todas", mudar o dia, "esta e as próximas", excluir categoria) são julgadas
-documento a documento: os que estavam em dia são aplicados e cada um dos outros vira um aviso. Não há "resolver todos".
-(c) A extensão automática de outro aparelho sobe o `rev` da regra. Uma edição offline da regra feita sobre a versão anterior
-vira aviso mesmo que ninguém tenha mexido nela "à mão".
+documento a documento: os que estavam em dia são aplicados e cada um dos outros vira um aviso. Não há "resolver todos" nem
+agrupamento por ação. **Pior caso**: um aviso por documento da ação que mudou no outro aparelho, ou seja, 1 (a repetição)
+mais uma por pendente dela. Medido no review: editar "todas" offline numa mensal que o outro aparelho encerrou dá **13**
+avisos (1 "mudou em outro aparelho" + 12 "foi excluído em outro aparelho"); numa semanal, cerca de **53**; numa diária,
+cerca de **370** (o horizonte é de 12 meses). Excluir categoria: até um por lançamento, repetição ou subcategoria dela que
+mudou lá; com "Deixar como está" na categoria ela fica, mas os lançamentos que estavam em dia já a perderam.
+(c) **Resolvida em parte** (ver "Conflito falso de repetição"): a extensão automática de outro aparelho não vira mais aviso.
+Sobra: (c1) a mescla só existe quando o app guardou a base da edição (cópia local com `rev`; fila gravada por esta versão);
+(c2) acontece uma vez por operação: se a regra subir de `rev` de novo entre o `stale` e o reenvio, mesmo que só por outra
+extensão, vira aviso; (c3) as ocorrências que o outro aparelho gerou só são acertadas pelo aparelho que editou, na
+sincronização completa seguinte; até lá ficam como nasceram (valores antigos, ou além do fim da repetição), e se alguém as
+editou nesse intervalo ficam como estão; (c4) uma ocorrência dessas que o usuário do outro aparelho moveu de data à mão é
+tratada como as outras (sai, se ficou além do fim ou fora do ritmo novo); (c5) num conflito **verdadeiro** de repetição
+que o aparelho tinha encerrado, o outro aparelho continua estendendo a regra até a pessoa escolher: as pendentes além do
+fim só saem na escolha; (c6) "Deixar como está" nesse caso **grava** o encerramento do aparelho (o texto do aviso diz).
 (d) A base é a da cópia local na hora de salvar, não a da tela aberta. Se a alteração de outro aparelho chega por sync com o
 formulário do mesmo item aberto, salvar grava por cima sem aviso.
 (e) Sem base conhecida vale "último vence": app anterior em cache, fila gravada por ele, e o que for editado depois da
