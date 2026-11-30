@@ -77,23 +77,44 @@ recorrências com a regra que tem: regrava o documento inteiro, sem o encerramen
 Duas camadas impedem que isso desfaça o encerramento e duplique lançamentos:
 
 - **App**: `init` não estende mais as recorrências; quem estende é o `onStatus`, depois de uma sincronização completa
-  (o pull já trouxe o encerramento). Se a sincronização falhar por falta de rede, estende assim mesmo, para o app seguir utilizável.
+  (o pull já trouxe o encerramento). Se a sincronização falhar por falta de rede, estende assim mesmo, para o app seguir utilizável
+  (outro erro, como um 500, não estende: espera a próxima sincronização que der certo). O que essa extensão offline grava é
+  barrado pelo servidor enquanto o cursor do aparelho for anterior ao encerramento; as exceções estão nas limitações (5) e (6).
 - **Servidor**: o `cursor` do push diz até onde o app leu. Se a regra tem `rev` maior que o cursor (o app não viu a versão gravada;
   app antigo sem `cursor` vale 0), o upsert dela continua sendo o último documento, **menos** o que reabriria a regra:
   `end_date` não é tirado nem adiado, `active` não volta a `true` e `generated_until` não recua (vale o mais restritivo, sem recusar,
   para nada virar "recusado" no aparelho antigo). Se o início novo ficar depois do fim gravado, o documento gravado é mantido.
-  Nessa mesma situação, INSERT de lançamento **pendente** com data depois do `end_date` da regra (ou depois do `generated_until`
-  de uma regra desativada) volta `conflict` e o app descarta a cópia local. Efetivado e lançamento que já existe nunca são barrados.
+  Nessa mesma situação, INSERT de lançamento **pendente** volta `conflict` (o app descarta a cópia local) quando a regra gravada
+  tem `end_date` e a data é **depois** dela (no próprio dia do fim entra), ou quando não tem `end_date` e está desativada
+  ("excluir todas": nenhuma pendente é legítima). A conta não usa o `generated_until`: o aparelho que encerrou quase sempre
+  estendeu antes, e a ordem regra/ocorrências dentro do lote não muda o resultado. Efetivado e lançamento que já existe
+  (UPDATE) nunca são barrados.
   A decisão vale por lote e é tomada no 1º contato com a regra: as escritas do próprio lote não contam como "outro aparelho".
 - Quem está em dia (cursor ≥ `rev` da regra) grava o que quiser: tirar ou adiar a data final e reativar continuam valendo.
 
-⚠️ **Limitações**: (1) o cursor é por app, não por documento. Duas edições da mesma regra que caiam em lotes diferentes do mesmo
-envio (fila com mais de 200 operações, ou resposta perdida e reenvio) fazem a segunda ser tratada como cópia antiga: ela não reabre
-a regra, o pull devolve o valor mais restritivo e o usuário refaz. Resolve com o `base_rev` por operação (issue #26).
+⚠️ **Limitações**: (1) o cursor é por app, não por documento, e fica **atrás da própria escrita** do aparelho mais vezes do que
+parece: sempre que o pull seguinte ao push não completa (app fechado ou rede caindo entre os dois), em lotes diferentes do mesmo
+envio (fila com mais de 200 operações, ou resposta perdida e reenvio), e o cursor gravado volta a 0 depois de qualquer
+`conflict`/`gone`/`rejected` ou de descartar um recusado, até o próximo pull (que vem depois do push). Nesse intervalo o aparelho
+é tratado como cópia antiga da regra que ele mesmo acabou de gravar: **afrouxar a regra (tirar ou adiar a data final, reativar)
+é desfeito em silêncio** (o push responde `ok`, vale o mais restritivo, e uma pendente nova além do fim antigo volta `conflict`
+e é descartada). Hoje nenhum fluxo do app afrouxa uma regra (editar valor/descrição passa normalmente: só os três campos são
+mesclados), mas "tirar/adiar a data final" (issue #33) cai nisso. Só o `base_rev` por operação (issue #26) resolve.
 (2) Lançamento pendente que a cópia antiga gerou além do encerramento **e** o usuário editou offline sem efetivar é descartado junto.
 (3) Servidor restaurado de backup: o app reenvia tudo com cursor 0, então a regra fica com o encerramento mais restritivo entre o
-backup e o aparelho, e um pendente que o usuário moveu para depois do fim da regra não é recriado.
+backup e o aparelho, e não é recriado um pendente que o usuário moveu para depois do fim da regra nem um pendente de regra
+desativada sem data final (por exemplo, uma efetivada de repetição excluída que o usuário "desefetivou" depois do backup).
 (4) App novo contra servidor antigo (rollback): só a camada do app vale; a extensão feita offline segue sem proteção, como antes.
+(5) Efetivado nunca é barrado. Se o usuário efetiva offline uma ocorrência que a cópia antiga gerou além do encerramento e a
+regra tinha sido dividida ("editar esta e as próximas" em outro aparelho), a regra nova já tem a pendente dela na mesma data:
+ficam **uma efetivada (regra antiga) e uma pendente (regra nova) no mesmo dia**. Nada do usuário se perde e as duas aparecem
+na lista; quem sobra é excluído à mão.
+(6) Aparelho parado além da retenção do GC (ver "Limpeza de tombstones"): o push dá 409, a cópia local é trocada e a fila sobe
+com o cursor **novo**, então a proteção do servidor não atua. O app tira da fila, na troca, a extensão automática das
+recorrências (e a refaz depois, sobre a regra do servidor), mas **não** tira o que o usuário gravou: uma edição offline da regra
+(documento inteiro, feito sobre a cópia antiga) regrava a regra sem o encerramento do outro aparelho, e uma pendente gerada pela
+extensão que o usuário editou sem efetivar entra mesmo além do fim. O mesmo vale para fila gravada por versão anterior do app
+(sem a marca `auto`) e para o app antigo em cache, que estende ao abrir. Só a issue #26 resolve.
 
 **Isolamento e limites**: toda leitura/escrita filtra por `user_id`; ids e `op_id` valem por usuário.
 Cota: 50 mil documentos e 20 MB por usuário, 16 KB por documento; os contadores (`rows_n`, `bytes_n`, `total_n`) ficam em `users`
@@ -119,6 +140,11 @@ perdeu alguma exclusão, então **não** pode ser atendido de forma incremental:
   versão anterior do app não tem a marca: na dúvida não é enviada **nem** apagada (fica como recusado com a mensagem
   "não foi enviado; salve de novo para manter", a cópia local é mantida fora dos saldos, e salvar de novo a recria).
   Regra de recorrência recusada não é regravada sozinha pelo `extendRecurrences` enquanto estiver na lista.
+- Também na troca, sai da fila (sem virar recusado) a **extensão automática** das recorrências feita sobre a cópia antiga: a
+  regravação da regra e as ocorrências que ela gerou, para regra que o servidor tem. Enviadas com o cursor novo elas reabririam
+  uma regra encerrada em outro aparelho (issue #29); vale a regra do servidor e o app estende de novo depois do sync. Essas
+  operações levam a marca local `auto` (só o `extendRecurrences` grava com ela; não vai no push). Se a fila tem qualquer operação
+  do usuário para a regra, ela e suas ocorrências ficam como estão; ocorrência que o usuário efetivou ou editou também fica.
 - O marco é conferido junto da leitura/escrita: no pull ele é lido **depois** da consulta (um GC no meio vira um 409 a mais,
   nunca um 200 sem a exclusão) e no push é comparado **dentro** da transação do lote.
 - O app lê o cursor uma vez por envio: uma recusa zera o cursor gravado (o pull seguinte relê tudo), mas os lotes seguintes

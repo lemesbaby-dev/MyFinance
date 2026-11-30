@@ -179,8 +179,9 @@ var refKinds = map[string]string{"account_id": "account", "transfer_account_id":
 // adiado, `active` não volta a true e `generated_until` não recua. Devolve nil quando não há como conciliar
 // (o início novo fica depois do fim gravado): fica o documento que já estava.
 // Quem está em dia (cursor >= rev da regra) grava o que quiser, inclusive reabrir.
-// ponytail: o cursor é por app, não por documento; duas edições da mesma regra em lotes diferentes do mesmo envio
-// caem aqui e a segunda não reabre. Resolve com o base_rev por operação (issue #26).
+// ponytail: o cursor é por app, não por documento; uma edição da mesma regra feita pelo próprio aparelho antes de o
+// pull seguinte completar (outro lote do mesmo envio, pull que falhou, cursor zerado) cai aqui e não reabre.
+// Resolve com o base_rev por operação (issue #26); ver as limitações em docs/02.
 func staleRule(old string, norm json.RawMessage) json.RawMessage {
 	var cur, in recurrenceData
 	if json.Unmarshal([]byte(old), &cur) != nil || json.Unmarshal(norm, &in) != nil {
