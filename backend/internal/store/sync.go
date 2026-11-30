@@ -25,12 +25,15 @@ var (
 )
 
 // Op é uma alteração vinda da fila do app. Action: "upsert" | "delete".
+// BaseRev (issue #26): o `rev` do documento em que o app se baseou (0 = "não existe"). Ausente = app anterior à #26,
+// ou cópia local sem rev conhecido: vale a regra antiga (o último documento vence; cópia antiga por cursor, ver staleRule).
 type Op struct {
-	OpID   string          `json:"op_id"`
-	Kind   string          `json:"kind"`
-	ID     string          `json:"id"`
-	Action string          `json:"action"`
-	Data   json.RawMessage `json:"data"`
+	OpID    string          `json:"op_id"`
+	Kind    string          `json:"kind"`
+	ID      string          `json:"id"`
+	Action  string          `json:"action"`
+	Data    json.RawMessage `json:"data"`
+	BaseRev *int64          `json:"base_rev"`
 }
 
 // Status de cada operação do lote:
@@ -41,12 +44,18 @@ type Op struct {
 //	conflict  ocorrência de recorrência duplicada num INSERT (outro aparelho já gerou), ou gerada por cópia antiga
 //	          além do encerramento da regra (ver staleRule); o app descarta a cópia local
 //	rejected  inválida (ver Error); o app avisa o usuário
+//	stale     o documento mudou depois do `base_rev` da operação: nada é gravado; Rev e Data trazem a versão atual
+//	          e o app mostra o conflito ao usuário. Só existe para operação que mandou `base_rev`.
 //
 // Só operações "ok" entram em sync_ops: reenviar uma recusada devolve o mesmo status e o app descobre.
+// Rev: em "ok", o rev do documento depois da operação (a base das próximas edições dele); em "dup", só quando o
+// documento gravado ainda é o que a operação mandou (ninguém mexeu depois); em "stale", o rev atual.
 type OpResult struct {
-	OpID   string `json:"op_id"`
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
+	OpID   string          `json:"op_id"`
+	Status string          `json:"status"`
+	Error  string          `json:"error,omitempty"`
+	Rev    int64           `json:"rev,omitempty"`
+	Data   json.RawMessage `json:"data,omitempty"`
 }
 
 // Change é uma mudança entregue ao app no pull.
@@ -116,6 +125,9 @@ func (s *Store) Push(uid string, cursor int64, ops []Op) ([]OpResult, error) {
 		}
 		return v
 	}
+	// own: rev que ESTE lote deixou em cada documento. A operação seguinte do mesmo documento parte daí, e não do
+	// `base_rev` que o app tinha ao enfileirar (edições encadeadas offline levam todas a mesma base).
+	own := map[string]int64{}
 	nextRev := func() (int64, error) {
 		var r int64
 		err := tx.QueryRow(`UPDATE users SET rev=rev+1 WHERE id=? RETURNING rev`, uid).Scan(&r)
@@ -139,10 +151,14 @@ func (s *Store) Push(uid string, cursor int64, ops []Op) ([]OpResult, error) {
 			reject("tipo de entidade inválido")
 		case len(op.Data) > MaxDataBytes:
 			reject("documento grande demais")
-		case tx.QueryRow(`SELECT 1 FROM sync_ops WHERE user_id=? AND op_id=?`, uid, op.OpID).Scan(&seen) == nil:
-			res.Status = "dup"
+		case op.BaseRev != nil && *op.BaseRev < 0:
+			reject("base_rev inválido")
 		default:
-			res, err = s.apply(tx, uid, op, res, ex, parentOf, nextRev, stale, &u)
+			dup := tx.QueryRow(`SELECT 1 FROM sync_ops WHERE user_id=? AND op_id=?`, uid, op.OpID).Scan(&seen) == nil
+			if dup {
+				res.Status = "dup"
+			}
+			res, err = s.apply(tx, uid, op, res, ex, parentOf, nextRev, stale, own, dup, &u)
 			if err != nil {
 				return nil, err
 			}
@@ -179,9 +195,10 @@ var refKinds = map[string]string{"account_id": "account", "transfer_account_id":
 // adiado, `active` não volta a true e `generated_until` não recua. Devolve nil quando não há como conciliar
 // (o início novo fica depois do fim gravado): fica o documento que já estava.
 // Quem está em dia (cursor >= rev da regra) grava o que quiser, inclusive reabrir.
+// Só vale para operação SEM `base_rev` (app anterior à #26 em cache, fila antiga, cópia local ainda sem rev). Com
+// `base_rev` a regra é a geral de apply: base antiga = "stale", base em dia = grava o que veio.
 // ponytail: o cursor é por app, não por documento; uma edição da mesma regra feita pelo próprio aparelho antes de o
 // pull seguinte completar (outro lote do mesmo envio, pull que falhou, cursor zerado) cai aqui e não reabre.
-// Resolve com o base_rev por operação (issue #26); ver as limitações em docs/02.
 func staleRule(old string, norm json.RawMessage) json.RawMessage {
 	var cur, in recurrenceData
 	if json.Unmarshal([]byte(old), &cur) != nil || json.Unmarshal(norm, &in) != nil {
@@ -221,8 +238,10 @@ func pastEnd(tx *sql.Tx, uid string, norm json.RawMessage, stale func(string, in
 	return !r.Active || (r.EndDate != nil && t.Date > *r.EndDate)
 }
 
+// apply aplica uma operação. Com `dup` (op_id já aplicado) nada é gravado: só descobre se o documento ainda é o que
+// aquela operação deixou, para devolver o rev e a cadeia de edições do aparelho continuar depois de uma resposta perdida.
 func (s *Store) apply(tx *sql.Tx, uid string, op Op, res OpResult, ex exists, parentOf func(string) *string,
-	nextRev func() (int64, error), stale func(string, int64) bool, u *usage) (OpResult, error) {
+	nextRev func() (int64, error), stale func(string, int64) bool, own map[string]int64, dup bool, u *usage) (OpResult, error) {
 	var deleted bool
 	var old string
 	var oldRev int64 // 0 se o documento não existe
@@ -233,23 +252,54 @@ func (s *Store) apply(tx *sql.Tx, uid string, op Op, res OpResult, ex exists, pa
 		return res, err
 	}
 	oldLen := int64(len(old))
+	key := op.Kind + "/" + op.ID
+	// done: o documento está no rev `rev` por obra deste aparelho; é daí que parte a próxima operação dele.
+	done := func(rev int64) (OpResult, error) {
+		res.Rev, own[key] = rev, rev
+		return res, nil
+	}
+	// behind (issue #26): o app se baseou num rev e o documento já está em outro, gravado por outro aparelho.
+	// Nada é gravado; o app recebe a versão atual e mostra o conflito. Sem base_rev (app antigo) nunca é behind.
+	base := op.BaseRev
+	if r, ok := own[key]; ok && base != nil {
+		base = &r
+	}
+	behind := base != nil && found && !deleted && *base < oldRev
+	conflict := func() (OpResult, error) {
+		res.Status, res.Rev, res.Data = "stale", oldRev, json.RawMessage(old)
+		return res, nil
+	}
 
 	if op.Action == "delete" {
+		if dup {
+			if found && deleted {
+				return done(oldRev)
+			}
+			return res, nil
+		}
 		// Já excluído, ou desconhecido (a fila ordenada garante que o upsert chega antes): no-op.
 		if !found || deleted {
 			return res, nil
+		}
+		if behind { // excluir o que outro aparelho editou apagaria a edição dele em silêncio
+			return conflict()
 		}
 		rev, err := nextRev()
 		if err == nil {
 			_, err = tx.Exec(`UPDATE entities SET deleted_at=datetime('now'), rev=?, data='{}' WHERE user_id=? AND kind=? AND id=?`,
 				rev, uid, op.Kind, op.ID)
 		}
+		if err != nil {
+			return res, err
+		}
 		u.rows, u.bytes = u.rows-1, u.bytes-oldLen
-		return res, err
+		return done(rev)
 	}
 
 	if found && deleted {
-		res.Status = "gone"
+		if !dup {
+			res.Status = "gone"
+		}
 		return res, nil
 	}
 	if found {
@@ -267,12 +317,28 @@ func (s *Store) apply(tx *sql.Tx, uid string, op Op, res OpResult, ex exists, pa
 		ex = func(kind, id string) bool { return prev[kind+"/"+id] || ex0(kind, id) }
 	}
 	norm, verr := validateData(op.Kind, op.ID, op.Data, ex, parentOf)
+	same := verr == nil && found && string(norm) == old
+	if dup {
+		if same {
+			return done(oldRev)
+		}
+		return res, nil // outro aparelho mexeu depois: sem rev, a próxima operação deste mantém a base antiga
+	}
 	if verr != nil {
 		res.Status, res.Error = "rejected", verr.Error()
 		return res, nil
 	}
+	if base != nil {
+		if same { // o documento já é este (dois aparelhos fizeram a mesma coisa, ou um reenvio esquecido): nada a gravar
+			return done(oldRev)
+		}
+		if behind {
+			return conflict()
+		}
+	}
 	switch {
-	case op.Kind == "recurrence" && stale(op.ID, oldRev) && found:
+	// stale() roda mesmo com base_rev: o veredito do 1º contato do lote com a regra é o que o pastEnd usa.
+	case op.Kind == "recurrence" && found && stale(op.ID, oldRev) && base == nil:
 		if norm = staleRule(old, norm); norm == nil {
 			return res, nil
 		}
@@ -310,7 +376,10 @@ func (s *Store) apply(tx *sql.Tx, uid string, op Op, res OpResult, ex exists, pa
 		}
 		return res, nil
 	}
-	return res, err
+	if err != nil {
+		return res, err
+	}
+	return done(rev)
 }
 
 // Rev é o contador atual do usuário: o app compara com o seu cursor para detectar banco restaurado.
