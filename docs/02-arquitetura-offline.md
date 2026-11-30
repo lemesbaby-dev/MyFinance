@@ -103,7 +103,8 @@ Na 1ª sincronização da versão nova o pull relê desde 0 uma vez para carimba
   meio, vem sem `rev`: as operações seguintes mantêm a base antiga e voltam `stale`. Não há coluna nova em `sync_ops`.
 - **`stale` não entra em `sync_ops`**: reenviar devolve `stale` de novo.
 - **Ressincronização 409** (`replaceAll`): a fila, as bases e o `rev` da cópia local dos itens na fila não são tocados. O
-  reenvio é julgado pelo `rev` que o aparelho tinha, e não pelo cursor novo.
+  reenvio é julgado pelo `rev` que o aparelho tinha, e não pelo cursor novo. As operações que o `replaceAll` tira da fila
+  levam junto as entradas delas em `meta.bases` e `meta.basedocs`.
 - **Isolamento**: a base só é comparada com o documento do próprio usuário; o `stale` só devolve documento dele.
 
 **No app** (`sync.js` `push`, `db.js` `settle`). No `stale`, a cópia local vira a versão do servidor (que entra nos saldos) e a
@@ -112,25 +113,29 @@ seções, porque são coisas diferentes: **Mudou em outro aparelho** (conflito: 
 **Recusados pelo servidor** (o item **não entra** nos saldos). A faixa do topo conta os dois separados. No conflito:
 
 - alteração: "mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá", e uma linha por campo
-  diferente com os dois valores formatados ("Valor: a sua R$ 20,00 · a de lá R$ 10,00"; dinheiro, data, nome da conta e
-  da categoria, "efetivado"/"pendente", "ativa"/"encerrada", ritmo por extenso; `lib/conflict.js`). **Usar a minha** regrava
-  o documento inteiro do aparelho sobre a versão atual (inclusive o que foi mudado lá: a lista mostra o que volta atrás);
-  **Deixar como está** descarta a versão do aparelho.
+  diferente com os dois valores formatados ("Valor: a sua versão R$ 20,00 · a que está valendo R$ 10,00"; dinheiro, data,
+  nome da conta e da categoria, "efetivado"/"pendente", "ativa"/"encerrada", ritmo por extenso; `lib/conflict.js`). "A que
+  está valendo", e não "a de lá": depois do aviso o item pode ter sido salvo de novo no próprio aparelho. Se a diferença
+  está só em campo que a tela não mostra (data em que foi efetivado, parcelas), sai uma linha genérica, nunca aviso vazio.
+  **Usar a minha** regrava o documento inteiro do aparelho sobre a versão atual (inclusive o que foi mudado lá: a lista
+  mostra o que volta atrás); **Deixar como está** descarta a versão do aparelho e **não grava nada**, em nenhum tipo de
+  documento: fica valendo a versão do servidor, que já é a cópia local.
 - exclusão: "mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído". O item volta para a lista.
   **Excluir** refaz a exclusão; **Deixar como está** mantém.
 - **O aviso só sai por um dos dois botões.** Ele guarda a única cópia da versão do aparelho, então salvar o item por
   outra tela (efetivar na lista, editar no formulário) **não** o apaga: a edição nova é gravada e enviada normalmente,
   sobre a versão que ficou valendo, e o aviso continua lá com a versão antiga do aparelho ("Usar a minha" depois disso
   regrava essa versão antiga por cima da edição nova; as linhas de diferença mostram). Gravação automática também não apaga.
-- **Repetição cuja ação gravou outros documentos** (`partial` no aviso; a marca vem de `meta.basedocs`, ver abaixo): o
-  aviso diz que a mudança ficou pela metade (os lançamentos mudaram, a repetição não) e o que cada botão faz.
-- **Repetição que o aparelho tinha encerrado ou encurtado** (encerrar, excluir "todas"/"esta e as próximas", "esta e as
-  próximas" na edição, mudar o dia, data final mais cedo): enquanto o aviso espera, este aparelho não estende essa
-  repetição. **Deixar como está** mantém os dados de lá, mas grava o encerramento do aparelho (`closing`: a menor data
-  final, `active` falso se algum dos dois desativou; data final antes do início de lá vira desativada); **Usar a minha**
-  grava a versão do aparelho. Nos dois casos saem junto as pendentes da repetição além do fim (`beyond`): a ação original
-  já tinha tirado ou religado as que existiam, então o que há ali nasceu de uma extensão feita sobre a regra ainda aberta.
-  Sem isso a metade antiga de um "esta e as próximas" ficaria aberta e geraria o mesmo lançamento em dobro todo mês.
+- **Repetição cuja ação gravou outros documentos** (`partial` no aviso; a marca vem de `meta.basedocs`, ver abaixo): os
+  lançamentos da ação já foram aplicados (alterados, excluídos ou passados para outra repetição) e a regra não. O aviso
+  diz que a mudança ficou pela metade e o que cada botão faz. **Usar a minha** grava a versão do aparelho e termina a
+  mudança; saem junto as pendentes da repetição além do fim dessa versão (`beyond`): a ação original já tinha tirado ou
+  religado as que existiam, então o que há ali nasceu de uma extensão feita sobre a regra ainda aberta. **Deixar como
+  está** não grava nada (N1 do re-review do PR #38): a repetição fica como está no servidor, a mudança continua pela
+  metade e a pessoa a **refaz** (encerrar de novo, pôr a data final de novo); com o aparelho em dia, a nova tentativa
+  vale inteira, sem aviso. O app não tenta adivinhar "o encerramento que o aparelho queria": a versão guardada no aviso
+  não diz o que a pessoa mudou, só como o documento ficou, e aplicar parte dela desfazia mudança do outro aparelho.
+- Enquanto o aviso espera, a repetição segue sendo estendida (neste aparelho e no outro), sobre a versão do servidor.
 
 **Extensão automática das repetições** (`extendRecurrences`, marca `auto`): **só regrava a regra quando gera ocorrência**
 (ou, uma vez por regra, quando o horizonte passa da data final: é o que a tela usa para mostrar "encerrada"). Antes
@@ -147,6 +152,9 @@ mexido nela. O app resolve sozinho, sem aviso:
 
 - Ao gravar uma edição **do usuário** numa repetição, o app guarda em `meta.basedocs` (`seq → { data, multi }`, fora da
   operação, como `meta.bases`) o documento sobre o qual ela foi feita. `multi` = a ação gravou outros documentos junto.
+  O `generated_until` guardado nessa base é o da **última versão vinda do servidor**, e não o da cópia local: cada
+  repetição da cópia local leva o campo `sgu` (fora de `data`), que as gravações locais carregam adiante e que some
+  quando a versão do servidor é gravada (pull, `stale`). Faz diferença quando o aparelho estendeu sem rede antes da ação.
 - Se a operação volta `stale` e a versão do servidor **só difere dessa base em `generated_until`** (comparação campo a
   campo, ausente = `null`), ela **fica na fila** e é reenviada no lote seguinte com `base_rev` = `rev` do servidor e o
   **maior `generated_until`** (o que o outro aparelho gerou não é gerado de novo). Se a edição mudou o ritmo
@@ -157,10 +165,15 @@ mexido nela. O app resolve sozinho, sem aviso:
   ainda tinha a antiga) também fica na fila e vai de novo depois da regra, uma vez.
 - **Completar a ação** (`sweepMerged`, depois da sincronização completa seguinte): o outro aparelho só subiu o `rev` porque
   gerou ocorrências, que não existiam neste aparelho quando o usuário agiu. São as pendentes da repetição com data depois
-  do `generated_until` da base (guardada em `meta.merged`). Elas recebem o que a ação teria feito: **saem** se ficaram além
+  do `generated_until` da base (guardada em `meta.merged`), que é o da última versão vinda do servidor. Assim entram
+  também as datas que este aparelho gerou sozinho, sem rede, **antes** da ação (N2 do re-review): o outro aparelho gerou
+  as mesmas, com outro id; as daqui voltam `conflict` (duplicadas) e são descartadas, e as de lá são as que ficam.
+  Elas recebem o que a ação teria feito: **saem** se ficaram além
   do fim da repetição (encerrada, data final, metade antiga de "esta e as próximas": a regra nova gera essas datas) ou fora
   do ritmo novo; senão **ganham os campos que o usuário mudou** na regra (descrição, valor, conta, categoria), como em
-  editar "todas". São gravações `auto`: se alguém mexeu nelas no meio, fica a de lá, sem aviso.
+  editar "todas". São gravações `auto`, as alterações **e as exclusões**: se alguém mexeu nelas entre o acerto ser
+  enfileirado e chegar ao servidor, fica a de lá, sem aviso (a pessoa não pediu essa gravação). Roda uma vez por ação,
+  só com a fila vazia e só se a repetição não tem aviso; efetivadas nunca são tocadas.
 - **Por que no app e não no servidor**: o servidor não guarda a versão anterior do documento, então só quem editou sabe
   qual era a base. Decidir lá exigiria mandar a base no push (campo novo, que o servidor anterior recusa, e uma forma
   canônica do documento igual nos dois lados) ou guardar histórico (migração de schema). No app não muda o protocolo: com o
@@ -191,11 +204,21 @@ mudou lá; com "Deixar como está" na categoria ela fica, mas os lançamentos qu
 Sobra: (c1) a mescla só existe quando o app guardou a base da edição (cópia local com `rev`; fila gravada por esta versão);
 (c2) acontece uma vez por operação: se a regra subir de `rev` de novo entre o `stale` e o reenvio, mesmo que só por outra
 extensão, vira aviso; (c3) as ocorrências que o outro aparelho gerou só são acertadas pelo aparelho que editou, na
-sincronização completa seguinte; até lá ficam como nasceram (valores antigos, ou além do fim da repetição), e se alguém as
-editou nesse intervalo ficam como estão; (c4) uma ocorrência dessas que o usuário do outro aparelho moveu de data à mão é
+sincronização completa seguinte; até lá ficam como nasceram (valores antigos, ou além do fim da repetição). O acerto
+**não distingue** uma ocorrência dessas que alguém editou à mão no outro aparelho depois da ação (valor próprio, nota):
+se ela continua pendente, os campos que a ação mudou na regra são aplicados por cima (os outros, como a nota, ficam), ou
+ela sai se ficou além do fim, sem aviso. É o mesmo que editar "todas" faz com as pendentes locais, só que aqui a edição
+manual é posterior. Só escapa a que mudar no servidor entre o acerto ser enfileirado e enviado (aí a gravação `auto`
+volta `stale` e é descartada); (c4) uma ocorrência dessas que o usuário do outro aparelho moveu de data à mão é
 tratada como as outras (sai, se ficou além do fim ou fora do ritmo novo); (c5) num conflito **verdadeiro** de repetição
-que o aparelho tinha encerrado, o outro aparelho continua estendendo a regra até a pessoa escolher: as pendentes além do
-fim só saem na escolha; (c6) "Deixar como está" nesse caso **grava** o encerramento do aparelho (o texto do aviso diz).
+cuja ação gravou outros documentos, a mudança fica pela metade até a pessoa escolher, e os dois aparelhos continuam
+estendendo a regra do servidor: com "esta e as próximas" isso dá a mesma data nas duas repetições (a antiga, ainda sem
+data final, e a nova) enquanto o aviso espera. "Usar a minha" tira as pendentes além do fim; (c6) "Deixar como está"
+**não conserta** a metade que faltou: a pessoa refaz a mudança (o texto do aviso diz). Num "esta e as próximas", refazer
+é pôr a data final na repetição antiga (tela de Repetições) ou encerrá-la; (c7) o corte do acerto vem de `sgu`, que só
+é renovado quando a versão do servidor é gravada na cópia local: entre o `ok` de um envio e o pull seguinte ele pode
+estar um passo atrás, e o acerto olha também ocorrências que este aparelho já tinha (a ação já passou por elas; só muda
+alguma coisa se a pessoa editou uma delas à mão depois da ação, ou se a ação valia "a partir de" uma data posterior a elas).
 (d) A base é a da cópia local na hora de salvar, não a da tela aberta. Se a alteração de outro aparelho chega por sync com o
 formulário do mesmo item aberto, salvar grava por cima sem aviso.
 (e) Sem base conhecida vale "último vence": app anterior em cache, fila gravada por ele, e o que for editado depois da
