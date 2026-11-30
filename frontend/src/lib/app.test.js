@@ -2121,7 +2121,33 @@ const metaEmpty = async (who) => {
   for (const k of ['bases', 'basedocs', 'merged']) assert.deepEqual(await db.getMeta(k, {}), {}, `${who}: meta.${k} vazio no fim`);
 };
 
-for (const [ritmo, { over, from }] of Object.entries(R39)) for (const [acao, [fam, act]] of Object.entries(ACTS39)) for (const depois of [0, 1]) {
+// Duas edições "todas" seguidas da mesma repetição (sugestão 1 do review do PR #40): na confirmação da segunda a base já
+// tem o valor novo; se ela trocasse a que ficou guardada na primeira (`!merged[a.id]` em db.settle), a gêmea ficaria com
+// a descrição nova e o valor antigo.
+const DUAS39 = {
+  'editar "todas" o valor e depois a descrição': ['all', async (id, from) => {
+    await A.editRecurring(tx(id, from), 'all', { amount_cents: 120000 });
+    await A.editRecurring(tx(id, from), 'all', { description: 'Aluguel novo' });
+  }],
+};
+// [ritmo, ação, B abre no dia seguinte?]. O conjunto que o review do PR #40 mostrou suficiente (as mutações mortas caem
+// igual nos 4 ritmos e nas 7 ações; nenhuma é morta por teste do dia seguinte, que o #38 já cobre): no mesmo dia, a mensal
+// com todas as ações, a diária com duas (envia em mais de um lote), semanal e anual com uma; no dia seguinte, a mensal
+// com uma ação de cada família.
+const CASOS39 = [
+  ...Object.keys({ ...ACTS39, ...DUAS39 }).map((acao) => ['mensal', acao, 0]),
+  ['diária', 'editar "todas"', 0],
+  ['diária', 'encerrar', 0],
+  ['semanal', '"esta e as próximas"', 0],
+  ['anual', 'data final mais cedo', 0],
+  ['mensal', 'editar "todas"', 1],
+  ['mensal', '"esta e as próximas"', 1],
+  ['mensal', 'encerrar', 1],
+];
+
+for (const [ritmo, acao, depois] of CASOS39) {
+  const { over, from } = R39[ritmo];
+  const [fam, act] = ACTS39[acao] ?? DUAS39[acao];
   test(`#39 (${ritmo}) A estende sem rede e faz ${acao}; B abre ${depois ? 'no dia seguinte' : 'no mesmo dia'}: nenhuma ocorrência errada`, async (t) => {
     clock(t);
     srv = fakeServer(true);
@@ -2169,6 +2195,7 @@ for (const [ritmo, { over, from }] of Object.entries(R39)) for (const [acao, [fa
       assert.deepEqual(plain(txs.filter((x) => x.status === 'paid')), paga, `${quando}: efetivada intacta`);
       assert.deepEqual(recs.map(({ generated_until, ...r }) => r), queria.recs.map(({ generated_until, ...r }) => r), `${quando}: as repetições são as que A deixou`);
       if (fam === 'all') assert.deepEqual([...new Set(pend.map((x) => x.amount_cents))], [120000], `${quando}: nenhuma pendente com o valor antigo`);
+      if (acao in DUAS39) assert.deepEqual([...new Set(pend.map((x) => x.description))], ['Aluguel novo'], `${quando}: nenhuma pendente com a descrição antiga`);
       if (fam === 'from') {
         assert.deepEqual(plain(txs.filter((x) => x.date < from)), antes.filter((x) => x.date < from), `${quando}: anteriores ao "a partir de" intactas`);
         const nova = recs.find((r) => r.id !== id);

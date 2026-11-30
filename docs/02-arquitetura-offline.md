@@ -229,9 +229,16 @@ data final, e a nova) enquanto o aviso espera. "Usar a minha" tira as pendentes 
 estar um passo atrás, e o acerto olha também ocorrências que este aparelho já tinha (a ação já passou por elas; só muda
 alguma coisa se a pessoa editou uma delas à mão depois da ação, ou se a ação valia "a partir de" uma data posterior a elas);
 (c8) no caso do mesmo dia (issue #39) o acerto só alcança o que chegou **depois** da confirmação da edição (`had`). Se
-as ocorrências do outro aparelho já estavam na cópia local antes disso (ressincronização completa, 409, feita antes do
-envio: aparelho parado além do GC de tombstones, que abriu sem rede, editou, e o outro abriu no mesmo dia), elas ficam
-como nasceram, como era antes da correção; e cópia local sem `sgu` (versão anterior do app) não dispara o acerto.
+as ocorrências do outro aparelho já estavam na cópia local antes disso, elas ficam como nasceram, como era antes da
+correção. São duas janelas, as duas medidas no review do PR #40: a ressincronização completa (409) feita antes do envio
+(aparelho parado além do GC de tombstones, que abriu sem rede, editou, e o outro abriu no mesmo dia); e a edição feita
+**durante uma sincronização em andamento, entre o push e o pull** (o aparelho estendeu sem rede, a rede volta, o push
+sobe a extensão e a pessoa edita antes de o pull ser aplicado: a edição é marcada `ext`, o pull traz as gêmeas e, na
+confirmação seguinte, elas já entram em `had`). No fluxo comum (fila inteira enviada antes do pull, mesmo em vários
+lotes) nenhuma das duas acontece. E cópia local sem `sgu` (versão anterior do app) não dispara o acerto;
+(c9) o acerto só completa ações feitas na **repetição**. Ação "só esta" (editar, efetivar, excluir) numa ocorrência
+nascida na extensão sem rede, cuja data o outro aparelho também gerou, ainda se perde sem aviso: as operações voltam
+`conflict`, a cópia daqui é descartada e fica a do outro aparelho, pendente e com o valor antigo (issue #41).
 (d) A base é a da cópia local na hora de salvar, não a da tela aberta. Se a alteração de outro aparelho chega por sync com o
 formulário do mesmo item aberto, salvar grava por cima sem aviso.
 (e) Sem base conhecida vale "último vence": app anterior em cache, fila gravada por ele, e o que for editado depois da
