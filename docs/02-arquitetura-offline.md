@@ -155,6 +155,10 @@ mexido nela. O app resolve sozinho, sem aviso:
   O `generated_until` guardado nessa base é o da **última versão vinda do servidor**, e não o da cópia local: cada
   repetição da cópia local leva o campo `sgu` (fora de `data`), que as gravações locais carregam adiante e que some
   quando a versão do servidor é gravada (pull, `stale`). Faz diferença quando o aparelho estendeu sem rede antes da ação.
+  **Limitação (issue #39):** se o outro aparelho abriu o app no **mesmo dia** dessa extensão sem rede, a regravação
+  automática chega com conteúdo idêntico ao do servidor (`ok`), a edição do usuário não volta `stale` e o acerto
+  pós-pull não roda: sobra uma ocorrência errada por data que colidiu (valor antigo, data em dobro ou pendente depois do
+  fim). Não cresce com o tempo e já era assim antes do `base_rev`.
 - Se a operação volta `stale` e a versão do servidor **só difere dessa base em `generated_until`** (comparação campo a
   campo, ausente = `null`), ela **fica na fila** e é reenviada no lote seguinte com `base_rev` = `rev` do servidor e o
   **maior `generated_until`** (o que o outro aparelho gerou não é gerado de novo). Se a edição mudou o ritmo

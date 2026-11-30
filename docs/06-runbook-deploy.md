@@ -165,10 +165,11 @@ Verificação além da seção 3, em dois aparelhos (ou duas abas anônimas) da 
    depois dele, se o B não abriu desde o mês anterior; para forçar no mesmo dia, adiante a data do B em um mês). Volte a
    rede do A: **nenhum aviso** em Mais, a mudança vale inteira (a regra e todas as pendentes) e, depois de sincronizar os
    dois de novo, a ocorrência que o B gerou está com o valor novo (ou saiu, se a repetição foi encerrada ou dividida),
-   sem data em dobro. Vale também se o A **abriu o app sem rede antes de editar** (ele mesmo gera a ocorrência nova, e
-   o B gera a mesma data): repita o teste adiantando a data do A em um mês, abrindo o app nele ainda offline e só
-   então editando. Coberto por teste automático com servidor simulado, em repetição mensal e diária; não foi conferido
-   em dois aparelhos de verdade.
+   sem data em dobro. Se o A **abriu o app sem rede antes de editar** (ele mesmo gera a ocorrência nova, e o B gera a
+   mesma data), só vale quando o B abre o app em **dia posterior** ao do A. Com os dois no **mesmo dia** ainda sobra uma
+   ocorrência errada por data que colidiu (valor antigo, data em dobro ou pendente depois do fim), como antes desta
+   release: ver issue #39. Conferido com o app real nos dois lados contra o servidor real em teste automatizado
+   temporário; não foi conferido em dois aparelhos de verdade.
 3. **"Deixar como está" não grava nada**: com o A offline, mude o valor de "todas" numa repetição com data final; no B,
    adie essa data final. Volte a rede do A: aviso em Mais, com "Valor" e "Data final". Toque em "Deixar como está": a
    data final e os lançamentos do B continuam lá, nos dois aparelhos, e "Tudo sincronizado" aparece sem nada por enviar.

@@ -51,7 +51,7 @@
   const cap = (s) => s[0].toUpperCase() + s.slice(1);
   const lines = (r) => diffs(r.data, current(r), nameOf).map((d) => (d.mine === undefined ? `${cap(d.label)}.` : `${cap(d.label)}: a sua versão ${d.mine} · a que está valendo ${d.theirs}`));
   // Repetição: a mudança gravou outros itens junto (`partial`). "Deixar como está" não grava nada: quem a quiser, refaz.
-  const HALF = 'A sua mudança ficou pela metade: já vale para os lançamentos (foram alterados ou excluídos), mas não para a repetição. "Usar a minha" termina a mudança. Se escolher "Deixar como está", a repetição fica como está e você precisa refazer a mudança (por exemplo, encerrar a repetição de novo): agora que este aparelho está em dia, ela vale inteira.';
+  const HALF = 'A sua mudança ficou pela metade: já vale para os lançamentos (foram alterados ou excluídos), mas não para a repetição. "Usar a minha" termina a mudança. Se escolher "Deixar como está", a repetição fica como está e você precisa refazer a mudança em Mês › Repetições (por exemplo, encerrar a repetição de novo): agora que este aparelho está em dia, ela vale inteira.';
   const conflicts = $derived(app.rejected.filter((r) => r.conflict).length);
 
   // Exportar e excluir a conta (LGPD): o servidor é a fonte; precisa de rede.
