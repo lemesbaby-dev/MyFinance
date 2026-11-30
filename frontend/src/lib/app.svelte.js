@@ -128,6 +128,39 @@ const sweepMerged = () => serial(async () => {
   await db.dropMerged(ids);
 });
 
+// Issue #41. Sem rede, este aparelho gerou uma ocorrência e o usuário agiu nela ("só esta": editou, efetivou, excluiu);
+// outro aparelho gerou a mesma data com outro id e enviou antes. A criação daqui voltou `conflict`, a cópia foi descartada
+// e as operações do usuário foram junto (ver db.settle, `lost`). Agora que o pull trouxe a ocorrência que ficou (mesma
+// repetição e mesma data), ela recebe o resultado final do usuário, como uma gravação normal dele (com `base_rev`: se
+// mudar lá antes de chegar, o servidor responde `stale` e vira aviso). Só se ela ainda está como foi gerada (igual à que
+// este aparelho gerou): se foi efetivada ou editada lá, nada é gravado e a versão daqui vira aviso em Mais, com as duas
+// saídas de sempre. Uma vez só: a marca sai aqui, aplicando ou não.
+// Não há o que fazer se a ocorrência daqui acabou entrando (o usuário a moveu de data ou de repetição: a operação dele
+// chegou sozinha), se a de lá não existe mais, ou se já está como o usuário deixou.
+const same = (a, b) => Object.keys({ ...a, ...b }).every((k) => (a[k] ?? null) === (b[k] ?? null));
+const sweepLost = () => serial(async () => {
+  const lost = await db.getMeta('lost', {});
+  const ids = Object.keys(lost);
+  if (!ids.length || (await db.pending())) return; // a fila ainda pode ter operação dessas ocorrências: fica para a próxima
+  const txs = await db.listRev('transaction'); // com o rev lido: é a base da reaplicação (como em extendRecurrences)
+  const items = [];
+  const notices = [];
+  for (const id of ids) {
+    const { base, data } = lost[id];
+    const [t, rev] = txs.find(([x]) => x.recurrence_id === base.recurrence_id && x.date === base.date) ?? [];
+    if (!t || txs.some(([x]) => x.id === id) || (data && same(doc(t), data))) continue;
+    // base: se um pull mudar a ocorrência entre esta leitura e a gravação, o servidor responde `stale` (aviso) em vez de
+    // a reaplicação passar por cima do outro aparelho (S1 do review do PR #43)
+    if (same(doc(t), base)) items.push({ ...(data ? put('transaction', t.id, data) : del('transaction', t.id)), base: rev });
+    else notices.push(data
+      ? { kind: 'transaction', id: t.id, action: 'upsert', label: data.description ?? '', conflict: true, data, error: 'mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá' }
+      : { kind: 'transaction', id: t.id, action: 'delete', label: t.description ?? '', conflict: true, error: 'mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído' });
+  }
+  if (items.length) await sync.saveMany(items);
+  await db.dropLost(ids, notices);
+  if (notices.length) app.status = { ...app.status, ...(await sync.status()) };
+});
+
 let started = false;
 
 export async function init(user) {
@@ -157,6 +190,8 @@ function listen() {
     // Estende só depois do pull (chegaram regras, e encerramentos, de outro aparelho). Sem rede estende assim mesmo,
     // para o app seguir utilizável: o servidor não deixa a cópia antiga reabrir a regra, e numa ressincronização completa
     // esta extensão sai da fila (docs/02, "cópia antiga", com as limitações).
+    // sweepLost primeiro: a ocorrência que o usuário efetivou não pode sair no acerto seguinte (ele só tira pendentes)
+    if (s.ok) await sweepLost();
     if (s.ok) await sweepMerged(); // antes de estender: o que sai aqui pode ser gerado de novo pela regra certa
     if (s.ok || s.offline) await extendRecurrences();
   });
