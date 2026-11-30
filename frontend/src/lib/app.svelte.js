@@ -167,10 +167,18 @@ const checkTx = (cents, date) => {
   if (!isValidISO(date)) throw new Error('Data inválida (use uma data entre 1900 e 2200).');
 };
 
+// O servidor só aceita um lançamento por repetição e data (índice único; excluídos não contam): mudar a data para a de
+// outro de `siblings` viraria "recusado". Recusa antes de gravar, no campo.
+const checkFreeDate = (tx, date, siblings) => {
+  if (date !== tx.date && siblings.some((t) => t.id !== tx.id && t.date === date))
+    fail('date', `Esta repetição já tem um lançamento em ${fullDate(date)}. Escolha outra data.`);
+};
+
 export async function saveTx(id, fields) {
   const old = id ? app.transactions.find((t) => t.id === id) : null;
   const d = txDoc({ ...(old ? doc(old) : {}), ...fields });
   checkTx(d.amount_cents, d.date);
+  if (old?.recurrence_id) checkFreeDate(old, d.date, app.transactions.filter((t) => t.recurrence_id === old.recurrence_id));
   await sync.save('transaction', id ?? uuidv7(), d);
   await reload();
 }
@@ -231,13 +239,19 @@ async function editOccurrence(tx, scope, changes, ruleChanges) {
   const base = doc(app.transactions.find((t) => t.id === tx.id) ?? tx);
   const shared = ruleChanges ?? Object.fromEntries(RECURRING_FIELDS.filter((k) => k in changes && (changes[k] ?? null) !== (tx[k] ?? null)).map((k) => [k, changes[k]]));
   const clicked = (extra) => put('transaction', tx.id, txDoc({ ...base, ...changes, ...extra }));
-  if (scope === 'following' && tx.date > rec.start_date) {
+  const split = scope === 'following' && tx.date > rec.start_date;
+  const next = pendingOf(rec.id).filter((t) => t.date > tx.date && t.id !== tx.id);
+  // Com regra nova, a clicada só divide a regra com as seguintes (religadas); senão, com todas as da regra.
+  checkFreeDate(tx, changes.date ?? tx.date, split ? next : app.transactions.filter((t) => t.recurrence_id === rec.id));
+  if (split) {
     const nid = uuidv7();
+    const eve = addDays(tx.date, -1);
     // As pendentes seguintes são religadas (não apagadas e regeradas): mantêm id, notas e edições individuais.
     // Por isso a regra nova herda o `generated_until` (nunca antes da clicada): só gera o que ainda não existia.
     await addRecurrence({ ...doc(rec), ...shared, generated_until: rec.generated_until > tx.date ? rec.generated_until : tx.date }, [
-      put('recurrence', rec.id, { ...doc(rec), end_date: addDays(tx.date, -1) }),
-      ...pendingOf(rec.id).filter((t) => t.date > tx.date && t.id !== tx.id).map((t) => put('transaction', t.id, { ...doc(t), ...shared, recurrence_id: nid })),
+      // nunca depois da data final que já tinha (a clicada pode ter sido movida para além dela)
+      put('recurrence', rec.id, { ...doc(rec), end_date: rec.end_date && rec.end_date < eve ? rec.end_date : eve }),
+      ...next.map((t) => put('transaction', t.id, { ...doc(t), ...shared, recurrence_id: nid })),
       clicked({ recurrence_id: nid }),
     ], nid);
   } else { // 'all' (ou 'following' na primeira ocorrência, que é a regra inteira)
