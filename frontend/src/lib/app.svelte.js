@@ -5,6 +5,7 @@ import * as db from './db.js';
 import * as sync from './sync.js';
 import { uuidv7 } from './uuid.js';
 import { materialize, validateRule, horizon, todayISO, txDoc, splitInstallments, addDays, validCents, isValidISO, balances, adjustment, nextOccurrence } from './finance.js';
+import { fullDate } from './format.js';
 
 export const app = $state({
   ready: false,
@@ -252,35 +253,60 @@ function generate(id, rec, taken) {
   };
 }
 
+// Erro de validação que a tela mostra no próprio campo (`field`).
+const fail = (field, msg) => { throw Object.assign(new Error(msg), { field }); };
+const BAD_DATE = 'Data inválida (use uma data entre 1900 e 2200).';
+
+// Repetição "parecida" com `rec` valendo em `date`: mesma descrição, tipo e conta (valor, categoria e ritmo podem ser outros:
+// é assim que fica a outra metade de uma repetição que mudou de dia e de valor juntos).
+const similarRule = (rec, date) => app.recurrences.find((r) => r.active && (!r.end_date || r.end_date >= date) &&
+  ['kind', 'description', 'account_id'].every((k) => r[k] === rec[k])) ?? null;
+
 /**
- * Mudança de ritmo/dia (`frequency`, `interval_n`, `start_date` = nova data-base; sem ela, `from`) ou de data final (`end_date`).
- * Devolve null se nada disso muda; senão { items (uma gravação atômica), rhythm, gone, edited }.
- *  ritmo/dia  as datas mudam, então religar as pendentes não serve: a partir do corte (`from`, ou a data-base se for antes)
- *             as pendentes saem e uma regra nova gera as novas; a antiga termina na véspera. Antes do corte e efetivadas não mudam.
+ * Mudança de ritmo/dia (`frequency`, `interval_n`, `start_date` = novo dia, opcional) ou de data final (`end_date`).
+ * Devolve null se nada disso muda; senão { items (uma gravação atômica), rhythm, gone, edited, paid, similar }.
+ *  ritmo/dia  as datas mudam, então religar as pendentes não serve: de `from` em diante as pendentes saem e uma regra nova gera
+ *             as novas; a antiga termina na véspera. Antes de `from` e efetivadas não mudam.
+ *             Sem `start_date` o dia fica: a sequência nova começa na próxima data do ritmo atual de `from` em diante.
+ *             Com `start_date` ela começa nessa data, mesmo que seja uma data do ritmo atual (mais tarde: pula as do meio).
+ *             Antes de `from` só vale se não há pendente entre as duas (senão o mês dobraria ou atrasadas seriam trocadas).
  *             Sem nada para guardar na antiga, ela mesma muda (não sobra regra vazia).
  *  data final só a regra: saem as pendentes depois dela, ou nascem as que faltavam.
- * `gone`: pendentes que saem; `edited`: quantas delas têm nota ou foram mudadas à mão (a tela avisa antes de gravar).
+ * `gone`: pendentes que saem; `edited`: quantas delas têm nota ou foram mudadas à mão; `paid`: efetivadas do começo da
+ * sequência nova em diante, fora das datas dela (ficam como estão: o mês delas pode ficar com dois lançamentos);
+ * `similar`: a data final sai ou vai mais longe e já há uma repetição parecida valendo depois dela (a outra metade de uma
+ * divisão). A tela avisa antes de gravar.
  */
 function schedulePlan(rec, from, c, shared = {}) {
   const sched = { frequency: c.frequency ?? rec.frequency, interval_n: c.interval_n ?? rec.interval_n, end_date: 'end_date' in c ? c.end_date || null : rec.end_date ?? null };
-  const start = c.start_date ?? from;
-  const rhythm = sched.frequency !== rec.frequency || sched.interval_n !== rec.interval_n || (c.start_date != null && nextOccurrence(rec, start) !== start);
+  const same = nextOccurrence(rec, from) ?? from;
+  const start = c.start_date || same;
+  if (!isValidISO(start)) fail(c.start_date && 'start', BAD_DATE);
+  // O novo dia vale sempre que muda alguma data: é outra que a mantida, ou a mesma num dia que a regra só alcança encolhendo (31 → 28/02).
+  const rhythm = sched.frequency !== rec.frequency || sched.interval_n !== rec.interval_n ||
+    (!!c.start_date && (start !== same || nextOccurrence({ ...rec, start_date: start }, addDays(start, 1)) !== nextOccurrence(rec, addDays(start, 1))));
   if (!rhythm && sched.end_date === (rec.end_date ?? null)) return null;
   const today = todayISO();
   if (!rec.active || (rec.end_date && rec.end_date < today)) throw new Error('Esta repetição está encerrada. Use "Repetir de novo".');
-  if (!isValidISO(start) || (sched.end_date && !isValidISO(sched.end_date))) throw new Error('Data inválida (use uma data entre 1900 e 2200).');
-  if (sched.end_date && sched.end_date !== rec.end_date && sched.end_date < today) throw new Error('A data final não pode ser antes de hoje. Para parar agora, use "Encerrar repetição".');
-  const cut = start < from ? start : from;
+  if (sched.end_date && !isValidISO(sched.end_date)) fail('end', BAD_DATE);
+  if (sched.end_date && sched.end_date !== rec.end_date && sched.end_date < today) fail('end', 'A data final não pode ser antes de hoje. Para parar agora, use "Encerrar repetição".');
+  if (sched.end_date && sched.end_date < (rhythm ? start : rec.start_date)) fail('end', `A data final não pode ser antes ${rhythm ? `do primeiro lançamento novo (${fullDate(start)})` : 'do início da repetição'}.`);
   const mine = app.transactions.filter((t) => t.recurrence_id === rec.id);
+  if (rhythm && mine.some((t) => t.status === 'pending' && t.date >= start && t.date < from))
+    fail('start', `Há lançamento pendente entre essa data e a de "Mudar a partir de". Escolha de ${fullDate(from)} em diante, ou mude a partir de uma data anterior.`);
+  const cut = start < from ? start : from;
   const gone = mine.filter((t) => t.status === 'pending' && (rhythm ? t.date >= cut : sched.end_date && t.date > sched.end_date));
   const keep = mine.filter((t) => !gone.includes(t));
   const taken = new Set(keep.map((t) => t.date));
   const edited = gone.filter((t) => t.notes || nextOccurrence(rec, t.date) !== t.date || RECURRING_FIELDS.some((k) => (t[k] ?? null) !== (rec[k] ?? null))).length;
+  const similar = rec.end_date && (!sched.end_date || sched.end_date > rec.end_date) ? similarRule(rec, addDays(rec.end_date, 1)) : null;
+  let paid = 0;
   let rules;
   let g;
   if (rhythm) {
     const next = { ...doc(rec), ...shared, ...sched, start_date: start, generated_until: null };
     validateRule(next);
+    paid = keep.filter((t) => t.date >= start && nextOccurrence(next, t.date) !== t.date).length; // em `keep`, de `cut` em diante só há efetivadas
     g = generate(keep.length ? uuidv7() : rec.id, next, taken);
     // A antiga termina na véspera do corte: nunca antes do início (o servidor recusa; aí ela é desativada) nem depois da data final que já tinha.
     const eve = addDays(cut, -1);
@@ -294,14 +320,14 @@ function schedulePlan(rec, from, c, shared = {}) {
     rules = [g.rule];
   }
   // Regras primeiro (o servidor exige a regra antes de quem a cita); exclusões antes das novas (índice único por regra e data).
-  return { items: [...rules, ...gone.map((t) => del('transaction', t.id)), ...g.txs], rhythm, gone: gone.length, edited };
+  return { items: [...rules, ...gone.map((t) => del('transaction', t.id)), ...g.txs], rhythm, gone: gone.length, edited, paid, similar };
 }
 
-/** O que `editRule` vai tirar ao mudar ritmo/dia/data final: { rhythm, gone, edited } (ver schedulePlan), ou null se nada disso muda. Não grava. */
+/** O que `editRule` vai fazer ao mudar ritmo/dia/data final: { rhythm, gone, edited, paid, similar } (ver schedulePlan), ou null se nada disso muda. Não grava. */
 export function scheduleImpact(id, from, changes) {
   const rec = app.recurrences.find((r) => r.id === id);
   const p = rec && schedulePlan(rec, from, changes);
-  return p ? { rhythm: p.rhythm, gone: p.gone, edited: p.edited } : null;
+  return p ? { rhythm: p.rhythm, gone: p.gone, edited: p.edited, paid: p.paid, similar: p.similar } : null;
 }
 
 /**
@@ -330,18 +356,29 @@ export const editRule = (id, from, changes) => serial(async () => {
 });
 
 /**
- * "Repetir de novo": repetição NOVA com os mesmos dados a partir de `start`, sem data final. A encerrada não é regravada
- * (guarda o histórico). Datas em que ela já tem lançamento não nascem de novo. Recusa se já há uma igual (mesmo tipo, descrição,
- * valor, conta e categoria, em qualquer ritmo) valendo nessa data: toque dobrado, a própria ainda ativa, ou a metade antiga de
- * uma repetição que só mudou de dia/ritmo. Sem isso o mesmo aluguel passaria a sair duas vezes.
+ * Valida o recomeço do "Repetir de novo" (data inválida ou antes de hoje: erro no campo; conta arquivada: erro geral) e devolve
+ * a repetição parecida (ver similarRule) que vale em `start`, ou null. Com parecida, a tela pede confirmação antes de gravar:
+ * pode ser toque dobrado, a própria ainda valendo, ou a outra metade de uma repetição que mudou de dia/ritmo (o mesmo aluguel
+ * sairia duas vezes), mas também podem ser duas contas iguais de verdade.
  */
-export const repeatAgain = (id, start) => serial(async () => {
+export function repeatCheck(id, start) {
+  const rec = app.recurrences.find((r) => r.id === id);
+  if (!rec) return null;
+  if (!isValidISO(start)) fail('again', BAD_DATE);
+  if (app.accounts.find((a) => a.id === rec.account_id)?.archived) throw new Error('A conta desta repetição está arquivada. Para repetir de novo, desarquive a conta na aba Contas.');
+  if (start < todayISO()) fail('again', 'Escolha uma data de hoje em diante.'); // no passado nasceriam atrasados de uma vez (milhares, numa diária)
+  return similarRule(rec, start);
+}
+
+/**
+ * "Repetir de novo": repetição NOVA com os mesmos dados a partir de `start`, sem data final. A encerrada não é regravada
+ * (guarda o histórico). Datas em que ela já tem lançamento não nascem de novo. Com uma parecida valendo (ver repeatCheck)
+ * só grava com `confirmed` (o usuário viu qual é e quis assim).
+ */
+export const repeatAgain = (id, start, confirmed = false) => serial(async () => {
   const rec = app.recurrences.find((r) => r.id === id);
   if (!rec) return;
-  if (!isValidISO(start)) throw new Error('Data inválida (use uma data entre 1900 e 2200).');
-  if (app.accounts.find((a) => a.id === rec.account_id)?.archived) throw new Error('A conta desta repetição está arquivada.');
-  if (app.recurrences.some((r) => r.active && (!r.end_date || r.end_date >= start) && ['kind', ...RECURRING_FIELDS].every((k) => (r[k] ?? null) === (rec[k] ?? null))))
-    throw new Error('Já existe uma repetição igual a esta valendo nessa data.');
+  if (repeatCheck(id, start) && !confirmed) throw new Error('Já existe uma repetição parecida valendo nessa data.');
   const g = generate(uuidv7(), { ...doc(rec), start_date: start, end_date: null, active: true, generated_until: null },
     new Set(app.transactions.filter((t) => t.recurrence_id === id).map((t) => t.date)));
   await sync.saveMany([g.rule, ...g.txs]);

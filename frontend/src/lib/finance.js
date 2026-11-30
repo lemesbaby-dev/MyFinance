@@ -140,6 +140,11 @@ export function nextOccurrence(rule, from) {
   } catch { return null; }
 }
 
+/** Data padrão do "Repetir de novo": a próxima do ritmo de hoje em diante e depois da data final (que ainda pode estar por vir). */
+export function restartDate(rec, today) {
+  try { return nextOccurrence(rec, rec.end_date >= today ? addDays(rec.end_date, 1) : today) ?? today; } catch { return today; }
+}
+
 /** Até onde materializar as ocorrências: hoje + N meses. */
 export const horizon = (today, months = 12) => addMonths(today, months);
 
