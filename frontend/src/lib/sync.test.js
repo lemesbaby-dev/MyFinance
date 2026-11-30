@@ -907,6 +907,7 @@ test('#38 B1 repetição: edição e depois a volta ao que o servidor tem → fi
   assert.deepEqual(srv.applied, []);
   assert.deepEqual(rule().data, rec({ generated_until: '2027-02-10' }));
   assert.deepEqual(await localRule(), rec({ generated_until: '2027-02-10' }));
+  assert.equal(await db.getMeta('merged', null), null, 'nada foi reenviado: não há ação para completar depois do pull');
 });
 
 test('#38 I3 salvar o item por outra tela não apaga o aviso de conflito; a edição nova entra normalmente', async () => {
@@ -978,4 +979,83 @@ test('#38 servidor falso como o real: excluir o que não existe ou já foi exclu
   await db.saveMany([{ kind: 'transaction', id: 't9', data: txd(), base: -1 }]);
   await sync();
   assert.deepEqual((await rejected()).map((r) => [r.id, r.error]), [['t9', 'base_rev inválido']]);
+});
+
+// ---------- re-review do PR #38 ----------
+
+// N5: conflito VERDADEIRO nunca é resolvido sozinho, seja qual for o campo que o outro aparelho mudou.
+for (const [nome, theirs] of [['mudou o valor', { amount_cents: 999 }], ['mudou a data final', { end_date: '2026-12-31' }], ['encerrou', { active: false }],
+  ['gravou um campo que só a versão do servidor tem', { extra: 'x' }]]) {
+  test(`#38 N5 repetição: o outro aparelho ${nome} e estendeu → aviso, nunca reenvio sozinho`, async () => {
+    await seededRule();
+    await save('recurrence', 'r1', rec({ description: 'daqui' }));
+    other('recurrence', 'r1', rec({ ...theirs, generated_until: '2027-02-10' }));
+    srv.online = true;
+    srv.posts = 0;
+    assert.deepEqual(await sync(), { ok: true });
+    assert.deepEqual((await rejected()).map((r) => [r.id, r.conflict, r.data.description]), [['r1', true, 'daqui']]);
+    assert.equal(srv.posts, 1, 'sem reenvio');
+    assert.deepEqual(srv.applied, []);
+    assert.deepEqual(rule().data, rec({ ...theirs, generated_until: '2027-02-10' }), 'a versão de lá não foi sobrescrita');
+    assert.deepEqual(await localRule(), rule().data);
+    assert.equal(await db.getMeta('merged', null), null);
+    assert.equal(await db.pending(), 0);
+  });
+}
+
+test('#38 N5 repetição reenviada: o aviso de uma edição anterior dela, no mesmo lote, não fica (vale a última palavra do usuário)', async () => {
+  await seededRule();
+  await save('recurrence', 'r1', rec({ amount_cents: 1200 }));
+  await save('recurrence', 'r1', rec({ amount_cents: 1200, description: 'Novo' }));
+  // o outro aparelho fez a mesma mudança de valor e estendeu: a 1ª edição é conflito verdadeiro; a 2ª partiu de um
+  // documento que só difere do servidor em generated_until, e é reenviada
+  other('recurrence', 'r1', rec({ amount_cents: 1200, generated_until: '2027-02-10' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.equal(await db.pending(), 0);
+  assert.deepEqual(rule().data, rec({ amount_cents: 1200, description: 'Novo', generated_until: '2027-02-10' }));
+  assert.deepEqual(await localRule(), rule().data);
+});
+
+test('#38 N3 exclusão automática (auto) baseada em versão antiga é descartada sem aviso, e a marca não vai no push', async () => {
+  const base = await seeded();
+  other('transaction', 't1', txd({ amount_cents: 2000 }));
+  await db.saveMany([{ kind: 'transaction', id: 't1', remove: true, auto: true, base }]);
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), [], 'sem aviso: não foi o usuário');
+  assert.equal(row('t1').deleted, false);
+  assert.equal((await db.get('transaction', 't1')).amount_cents, 2000, 'a cópia local volta a ser a do servidor');
+});
+
+test('#38 N2 a base guardada da edição leva o generated_until da última versão vinda do servidor, não o da extensão sem rede', async () => {
+  const base = await seededRule();
+  await db.saveMany([{ kind: 'recurrence', id: 'r1', data: rec({ generated_until: '2027-01-20' }), auto: true, base }]); // estendeu sem rede
+  await save('recurrence', 'r1', rec({ amount_cents: 1200, generated_until: '2027-01-20' }));
+  await save('recurrence', 'r1', rec({ amount_cents: 1300, generated_until: '2027-01-20' }));
+  assert.deepEqual((await db.nextOps(10)).map((o) => o.base?.data.generated_until), [undefined, '2027-01-10', '2027-01-10']);
+  other('recurrence', 'r1', rec({ generated_until: '2027-02-10' }));
+  srv.online = true;
+  assert.deepEqual(await sync(), { ok: true });
+  assert.deepEqual(await rejected(), []);
+  assert.deepEqual(await db.getMeta('merged'), { r1: rec() }, 'o corte do acerto pós-pull é o que o servidor tinha');
+  // a versão do servidor chegou pelo pull: a próxima edição parte do generated_until dela
+  await save('recurrence', 'r1', rec({ amount_cents: 1400, generated_until: '2027-02-10' }));
+  assert.equal((await db.nextOps(10))[0].base.data.generated_until, '2027-02-10');
+});
+
+test('#38 replaceAll: operação que sai da fila não deixa base para trás em meta.bases/basedocs', async () => {
+  const c = (kind, id, rev, data) => ({ kind, id, rev, deleted: false, data });
+  await db.applyChanges([c('recurrence', 'r1', 3, rec()), c('recurrence', 'r2', 4, rec()), c('transaction', 't1', 5, txd())], 5);
+  await db.save('recurrence', 'r1', rec({ amount_cents: 1 })); // sai: o servidor não tem mais r1
+  await db.saveMany([{ kind: 'recurrence', id: 'r2', data: rec({ generated_until: '2027-03-01' }), auto: true }]); // sai: extensão automática
+  await db.save('transaction', 't1', txd({ notes: 'fica' }));
+  assert.equal(Object.keys(await db.getMeta('bases')).length, 3);
+  assert.equal(Object.keys(await db.getMeta('basedocs')).length, 1);
+  await db.replaceAll([c('recurrence', 'r2', 9, rec()), c('transaction', 't1', 5, txd())], 9);
+  const left = (await db.nextOps(10)).map((o) => [o.id, String(o.seq)]);
+  assert.deepEqual(left.map(([id]) => id), ['t1']);
+  assert.deepEqual(Object.keys(await db.getMeta('bases')), left.map(([, seq]) => seq));
+  assert.deepEqual(await db.getMeta('basedocs'), {});
 });

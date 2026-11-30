@@ -6,7 +6,7 @@ import * as sync from './sync.js';
 import { uuidv7 } from './uuid.js';
 import { materialize, validateRule, horizon, todayISO, txDoc, splitInstallments, addDays, validCents, isValidISO, balances, adjustment, nextOccurrence } from './finance.js';
 import { fullDate } from './format.js';
-import { closing, beyond } from './conflict.js';
+import { beyond } from './conflict.js';
 
 export const app = $state({
   ready: false,
@@ -74,9 +74,8 @@ export const extendRecurrences = () => serial(async () => {
   const rejected = await db.getMeta('rejected', []);
   for (const [rec, base] of await db.listRev('recurrence')) { // lê do banco: a cópia em memória pode estar velha
     // regra recusada espera o usuário (descartar ou salvar de novo): regravá-la aqui a reenviaria sozinha, todo dia
-    // (aviso de conflito não segura: a cópia local já é a do servidor. A não ser que a versão do usuário encerrasse a
-    // repetição: os lançamentos que a ação dele tirou já saíram, e gerar aqui os traria de volta antes de ele escolher)
-    if (rejected.some((r) => r.kind === 'recurrence' && r.id === rec.id && (!r.conflict || (r.data && closing(r.data, rec))))) continue;
+    // (aviso de conflito não segura: a cópia local já é a do servidor, e é ela que vale até o usuário escolher)
+    if (rejected.some((r) => r.kind === 'recurrence' && r.id === rec.id && !r.conflict)) continue;
     const m = materialize(rec, h, uuidv7);
     if ((m.generated_until ?? '') <= (rec.generated_until ?? '')) continue; // nunca regrava com valor menor/igual
     // Só regrava a regra quando nasceu ocorrência (B1 do review do PR #38): regravar todo dia subia o `rev` dela em todo
@@ -100,6 +99,8 @@ export const extendRecurrences = () => serial(async () => {
 // agiu. Agora que o pull as trouxe, recebem o que a ação teria feito com elas: saem se ficaram além do fim da repetição
 // (encerrada, data final, "esta e as próximas": a regra nova gera essas datas) ou fora do ritmo novo; senão ganham os
 // campos que ele mudou na regra (como em editar "todas"). Gravação `auto`: se alguém mexeu nelas, fica a de lá, sem aviso.
+// O `generated_until` da base é o da última versão vinda do SERVIDOR (db.saveMany, `sgu`), e não o da cópia local: se
+// este aparelho estendeu sem rede antes da ação, as datas que ele mesmo gerou também nasceram lá, com outro id.
 // Só depois de uma sincronização completa. Se a edição acabou em aviso (a regra mudou de novo), não há o que completar.
 const SHARED = ['description', 'amount_cents', 'account_id', 'category_id'];
 const sweepMerged = () => serial(async () => {
@@ -538,35 +539,23 @@ export async function deleteTx(tx) {
 
 // ---------- sincronização ----------
 
-// A escolha do usuário num aviso de conflito: grava `item` e tira o aviso na mesma transação (`resolve`, ver db.saveMany).
-// `rule`: a repetição fica encerrada ou mais curta com esta escolha. Saem junto as pendentes dela além do fim: a ação que
-// a encerrou já tinha tirado (ou passado para outra repetição) as que existiam, então o que há ali nasceu depois, de uma
-// extensão feita sobre a regra ainda aberta, e repetiria o que a outra repetição gera.
-const settleConflict = (item, rule) => sync.saveMany([{ ...item, resolve: true },
-  ...(rule ? app.transactions.filter((t) => t.recurrence_id === item.id && beyond(rule, t)).map((t) => del('transaction', t.id)) : [])]);
-
-// A versão deste aparelho encerrava a repetição que ficou valendo? Devolve a de lá com o encerramento daqui (ver closing).
-const closes = (r) => {
-  const cur = r.kind === 'recurrence' && r.action === 'upsert' && app.recurrences.find((x) => x.id === r.id);
-  return cur ? closing(r.data, doc(cur)) : null;
-};
-
-// "Descartar" (recusado) ou "Deixar como está" (conflito). Num conflito de repetição que este aparelho tinha encerrado ou
-// encurtado, fica tudo como está lá MENOS o encerramento (B1(c) do review do PR #38): deixar a regra aberta deixaria duas
-// repetições gerando o mesmo lançamento, ou uma repetição "encerrada" gerando de novo.
+// "Descartar" (recusado) ou "Deixar como está" (conflito): nunca grava nada. Num conflito a versão deste aparelho é
+// descartada e fica valendo a do servidor, que já é a cópia local. Se a ação tinha gravado outros itens (aviso `partial`),
+// ela fica pela metade e o usuário a refaz, agora sobre a versão em dia (N1 do re-review do PR #38).
 export async function dismissRejected(i) {
-  const r = $state.snapshot(app.rejected[i]); // objeto puro: o IndexedDB não clona o proxy do estado
-  const closed = r?.conflict && closes(r);
-  if (closed) await settleConflict(put('recurrence', r.id, closed), closed);
-  else await db.dismissRejectedAt(i);
+  await db.dismissRejectedAt(i);
   await reload();
   sync.sync().catch(() => {});
 }
 
-// Conflito (issue #26), "usar a minha": regrava a versão deste aparelho (ou refaz a exclusão) sobre a que ficou valendo.
+// Conflito (issue #26), "usar a minha": regrava a versão deste aparelho (ou refaz a exclusão) sobre a que ficou valendo
+// e tira o aviso na mesma transação (`resolve`, ver db.saveMany). Repetição: saem junto as pendentes além do fim da versão
+// daqui. A ação que a encerrou já tinha tirado (ou passado para outra repetição) as que existiam, então o que há ali nasceu
+// depois, de uma extensão feita sobre a regra ainda aberta, e repetiria o que a outra repetição gera.
 export async function keepMine(i) {
-  const r = $state.snapshot(app.rejected[i]);
+  const r = $state.snapshot(app.rejected[i]); // objeto puro: o IndexedDB não clona o proxy do estado
   if (!r?.conflict) return;
-  await settleConflict(r.action === 'delete' ? del(r.kind, r.id) : put(r.kind, r.id, r.data), closes(r) && r.data);
+  const gone = r.action === 'upsert' && r.kind === 'recurrence' ? app.transactions.filter((t) => t.recurrence_id === r.id && beyond(r.data, t)) : [];
+  await sync.saveMany([{ ...(r.action === 'delete' ? del(r.kind, r.id) : put(r.kind, r.id, r.data)), resolve: true }, ...gone.map((t) => del('transaction', t.id))]);
   await reload();
 }

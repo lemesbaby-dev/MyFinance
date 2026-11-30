@@ -1,19 +1,6 @@
-// Aviso de conflito (issue #26), partes puras: o que muda entre "a sua" versão e "a de lá", e o encerramento de repetição.
+// Aviso de conflito (issue #26), partes puras: o que muda entre a versão deste aparelho e a que está valendo.
 import { money, fullDate } from './format.js';
 import { rhythm } from './finance.js';
-
-/**
- * A repetição `mine` (a deste aparelho) encerra ou encurta a que ficou valendo (`cur`)? Devolve `cur` com o encerramento
- * daqui (o resto fica como está lá), ou null se não há o que encerrar. É o que "Deixar como está" grava: os lançamentos
- * que a mesma ação tirou ou passou para outra repetição já foram aplicados, e a regra aberta voltaria a gerá-los em dobro.
- * Data final antes do início (o servidor recusa): a regra é desativada.
- */
-export function closing(mine, cur) {
-  const end = mine.end_date && (!cur.end_date || mine.end_date < cur.end_date) ? mine.end_date : cur.end_date ?? null;
-  const fits = !end || end >= cur.start_date;
-  const out = { ...cur, end_date: fits ? end : cur.end_date ?? null, active: cur.active && mine.active && fits };
-  return out.end_date !== (cur.end_date ?? null) || out.active !== cur.active ? out : null;
-}
 
 /** Lançamento pendente que sobra depois do fim da repetição `rec` (depois da data final; sem ela, se a regra está desativada). */
 export const beyond = (rec, t) => t.status === 'pending' && (rec.end_date ? t.date > rec.end_date : !rec.active);
@@ -37,6 +24,7 @@ const FIELDS = {
  * Diferenças entre a versão deste aparelho (`mine`) e a que ficou valendo (`cur`), prontas para ler:
  * [{ label, mine, theirs }]. `names(kind, id)` dá o nome da conta/categoria. Ritmo (frequência + intervalo) vira uma linha só.
  * `recurrence_id` (o lançamento passou para outra repetição) não tem valor que se leia: vira uma linha sem valores.
+ * Diferença só em campo que a tela não mostra (data em que foi efetivado, parcelas): uma linha genérica, nunca aviso vazio.
  */
 export function diffs(mine, cur, names = () => '') {
   if (!mine || !cur) return [];
@@ -47,5 +35,6 @@ export function diffs(mine, cur, names = () => '') {
   });
   if (differ('frequency') || differ('interval_n')) out.push({ label: 'ritmo', mine: rhythm(mine), theirs: rhythm(cur) });
   if (differ('recurrence_id')) out.push({ label: 'a sua versão liga este lançamento a outra repetição' });
+  if (!out.length && Object.keys({ ...mine, ...cur }).some(differ)) out.push({ label: 'a diferença está em detalhes que não aparecem aqui' });
   return out;
 }

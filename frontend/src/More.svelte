@@ -3,7 +3,7 @@
   import { sync } from './lib/sync.js';
   import { api } from './lib/api.js';
   import { toCSV } from './lib/csv.js';
-  import { diffs, closing } from './lib/conflict.js';
+  import { diffs } from './lib/conflict.js';
   import { getTheme, getCvd, setTheme, setCvd } from './lib/theme.js';
   import Card from './ui/Card.svelte';
   import Segmented from './ui/Segmented.svelte';
@@ -38,24 +38,20 @@
     await e?.prompt();
   }
 
-  const NAMES = { account: 'Conta', category: 'Categoria', recurrence: 'Recorrência', transaction: 'Lançamento' };
+  const NAMES = { account: 'Conta', category: 'Categoria', recurrence: 'Repetição', transaction: 'Lançamento' };
   const current = (r) => app[{ account: 'accounts', category: 'categories', recurrence: 'recurrences', transaction: 'transactions' }[r.kind]].find((x) => x.id === r.id);
   const describe = (r) => {
     const doc = current(r);
     const name = doc?.name ?? doc?.description ?? r.label; // excluído em outro aparelho: o rótulo foi guardado com o recusado
     return `${NAMES[r.kind]}${name ? ` "${name}"` : ''}`;
   };
-  // Conflito (issue #26): o que muda entre a versão deste aparelho e a que ficou valendo, com os valores (lib/conflict.js).
+  // Conflito (issue #26): o que muda entre a versão deste aparelho e a que está valendo, com os valores (lib/conflict.js).
+  // "A que está valendo", e não "a de lá": depois do aviso o item pode ter sido salvo de novo neste mesmo aparelho.
   const nameOf = (kind, id) => app[kind === 'account' ? 'accounts' : 'categories'].find((x) => x.id === id)?.name;
   const cap = (s) => s[0].toUpperCase() + s.slice(1);
-  const lines = (r) => diffs(r.data, current(r), nameOf).map((d) => (d.mine === undefined ? `${cap(d.label)}.` : `${cap(d.label)}: a sua ${d.mine} · a de lá ${d.theirs}`));
-  // Repetição: a mudança gravou outros itens junto (`partial`) e/ou a versão daqui a encerrava (ver dismissRejected).
-  const half = (r) => {
-    const cur = r.kind === 'recurrence' && r.data && current(r);
-    const ends = cur && closing(r.data, cur);
-    if (r.partial) return `A mudança ficou pela metade: os lançamentos que já existiam mudaram, mas a repetição não. "Usar a minha" termina a mudança. "Deixar como está" ${ends ? 'mantém os dados de lá e aplica só o fim que você escolheu, para a repetição não gerar lançamentos em dobro' : 'mantém a repetição como ficou lá: os próximos lançamentos nascem com os dados de lá'}.`;
-    return ends ? '"Deixar como está" mantém os dados de lá e aplica só o fim que você escolheu para a repetição.' : '';
-  };
+  const lines = (r) => diffs(r.data, current(r), nameOf).map((d) => (d.mine === undefined ? `${cap(d.label)}.` : `${cap(d.label)}: a sua versão ${d.mine} · a que está valendo ${d.theirs}`));
+  // Repetição: a mudança gravou outros itens junto (`partial`). "Deixar como está" não grava nada: quem a quiser, refaz.
+  const HALF = 'A sua mudança ficou pela metade: já vale para os lançamentos (foram alterados ou excluídos), mas não para a repetição. "Usar a minha" termina a mudança. Se escolher "Deixar como está", a repetição fica como está e você precisa refazer a mudança (por exemplo, encerrar a repetição de novo): agora que este aparelho está em dia, ela vale inteira.';
   const conflicts = $derived(app.rejected.filter((r) => r.conflict).length);
 
   // Exportar e excluir a conta (LGPD): o servidor é a fonte; precisa de rede.
@@ -144,7 +140,7 @@
   <section class="sec">
     <h2>Mudou em outro aparelho ({conflicts})</h2>
     <p class="muted small">Estes itens mudaram em outro aparelho antes de a sua alteração chegar. Nada se perdeu: eles seguem valendo, e contam nos saldos, como ficaram lá. A sua versão está guardada aqui até você escolher.</p>
-    <p class="muted small">"Usar a minha" troca o item inteiro pela sua versão, inclusive o que foi mudado lá. "Deixar como está" descarta a sua.</p>
+    <p class="muted small">"Usar a minha" troca o item inteiro pela sua versão, inclusive o que foi mudado lá. "Deixar como está" descarta a sua e não muda mais nada.</p>
     <Card pad={false}>
       <ul>
         {#each app.rejected as r, i (i)}
@@ -153,7 +149,7 @@
               <div class="grow">
                 <strong>{describe(r)}</strong><span class="muted small">{r.error}</span>
                 {#each lines(r) as line (line)}<span class="small">{line}</span>{/each}
-                {#if half(r)}<span class="muted small">{half(r)}</span>{/if}
+                {#if r.partial}<span class="muted small">{HALF}</span>{/if}
               </div>
               <div class="acts">
                 <Button variant="secondary" size="sm" onclick={() => keepMine(i)}>{r.action === 'delete' ? 'Excluir' : 'Usar a minha'}</Button>

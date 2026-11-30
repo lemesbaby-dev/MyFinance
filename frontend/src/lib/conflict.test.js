@@ -1,7 +1,7 @@
 // node --test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { diffs, closing, beyond } from './conflict.js';
+import { diffs, beyond } from './conflict.js';
 
 const nbsp = (s) => s.replace(/ /g, ' ');
 const names = (kind, id) => ({ 'account/a1': 'Nubank', 'account/a2': 'Carteira', 'category/c1': 'Moradia' })[`${kind}/${id}`];
@@ -47,17 +47,12 @@ test('diffs: conta e categoria (tipo, saldo inicial, arquivada)', () => {
   assert.deepEqual(show({ kind: 'income', parent_id: 'c1' }, { kind: 'expense', parent_id: null }), ['categoria-mãe: Moradia | nenhuma', 'tipo: receita | despesa']);
 });
 
-test('closing: só o encerramento daqui entra na versão de lá', () => {
-  const cur = { description: 'de lá', start_date: '2026-08-05', end_date: null, active: true };
-  assert.deepEqual(closing({ description: 'daqui', end_date: '2027-03-04', active: true }, cur), { ...cur, end_date: '2027-03-04' });
-  assert.deepEqual(closing({ end_date: '2026-11-26', active: false }, cur), { ...cur, end_date: '2026-11-26', active: false });
-  assert.deepEqual(closing({ end_date: null, active: false }, cur), { ...cur, active: false });
-  assert.equal(closing({ description: 'daqui', end_date: null, active: true }, cur), null, 'a daqui não encerra nada');
-  assert.equal(closing({ end_date: '2027-06-01', active: true }, { ...cur, end_date: '2027-03-04' }), null, 'a de lá já termina antes');
-  assert.deepEqual(closing({ end_date: '2027-01-01', active: true }, { ...cur, end_date: '2027-03-04' }), { ...cur, end_date: '2027-01-01' });
-  assert.equal(closing({ end_date: null, active: false }, { ...cur, active: false }), null);
-  // a de lá mudou o início para depois do fim daqui: data final antes do início seria recusada, então desativa
-  assert.deepEqual(closing({ end_date: '2026-09-01', active: true }, { ...cur, start_date: '2026-10-05' }), { ...cur, start_date: '2026-10-05', active: false });
+test('diffs: diferença só em campo que a tela não mostra (efetivado em, parcelas) vira uma linha genérica, nunca aviso vazio', () => {
+  const cur = { description: 'Mercado', amount_cents: 1000, status: 'paid', paid_at: '2026-11-05', installment_no: 1 };
+  assert.deepEqual(show({ ...cur, paid_at: '2026-11-07' }, cur), ['a diferença está em detalhes que não aparecem aqui']);
+  assert.deepEqual(show({ ...cur, installment_no: 2 }, cur), ['a diferença está em detalhes que não aparecem aqui']);
+  assert.deepEqual(show({ ...cur, paid_at: '2026-11-07', amount_cents: 2000 }, cur), ['valor: R$ 20,00 | R$ 10,00'], 'com diferença visível, só ela');
+  assert.deepEqual(show({ ...cur, paid_at: undefined }, { ...cur, paid_at: null }), [], 'ausente igual a null: não há diferença');
 });
 
 test('beyond: pendente depois da data final; sem data final, só se a repetição está desativada', () => {

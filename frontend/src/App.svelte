@@ -42,7 +42,7 @@
   const showFirstRun = $derived(app.ready && app.accounts.length === 0 && app.rejected.length === 0 && (app.synced || forceFirst));
   // Recusado (não entra nos saldos) e "mudou em outro aparelho" (entra, e espera uma escolha) são avisos diferentes.
   const refused = $derived(app.status.rejected - (app.status.conflicts ?? 0));
-  const notice = $derived([refused && `${refused} recusado(s) pelo servidor`, app.status.conflicts && `${app.status.conflicts} que mudou(aram) em outro aparelho, para você escolher`].filter(Boolean).join(' · '));
+  const notice = $derived([refused && `${refused} recusado(s) pelo servidor`, app.status.conflicts && `${app.status.conflicts === 1 ? '1 item mudou' : `${app.status.conflicts} itens mudaram`} em outro aparelho: escolha em Mais`].filter(Boolean).join(' · '));
   const tabbed = $derived(TABS.map(([k, t, i]) => (k === 'more' && (app.status.pending || app.status.rejected) ? [k, t, i, refused ? 'alterações recusadas pelo servidor' : app.status.rejected ? 'itens que mudaram em outro aparelho' : 'alterações por enviar'] : [k, t, i])));
   const waitingData = $derived(app.ready && app.accounts.length === 0 && !app.synced && !forceFirst);
 
@@ -148,7 +148,7 @@
         <Banner tone={app.status.rejected || (app.status.error && app.status.online && !app.status.offline) ? 'warn' : 'info'} icon={!app.status.online || app.status.offline ? 'cloud-off' : app.status.error ? 'alert' : 'refresh'}>
           {#if !app.status.online || app.status.offline}Offline — suas alterações ficam guardadas neste aparelho{:else if app.status.error}Não foi possível sincronizar: {app.status.error}{:else if pend}Enviando alterações…{/if}
           {#if pend} · {pend} por enviar{/if}
-          {#if app.status.rejected}{#if !app.status.online || app.status.offline || app.status.error || pend} · {/if}<strong>{notice}</strong> (veja em Mais){/if}
+          {#if app.status.rejected}{#if !app.status.online || app.status.offline || app.status.error || pend} · {/if}<strong>{notice}</strong>{#if !app.status.conflicts} (veja em Mais){/if}{/if}
         </Banner>
       {/if}
       <Header title={TABS.find(([k]) => k === tab)[1]} />

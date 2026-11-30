@@ -97,8 +97,9 @@ export const listRev = async (kind) => (await tx(['entities'], 'readonly', (s) =
 const getBases = async (meta) => (await wrap(meta.get('bases')))?.value ?? {};
 // B1 do review do PR #38. Edição do USUÁRIO numa repetição guarda também, em `meta.basedocs` (seq → { data, multi }), o
 // documento sobre o qual ela foi feita: é com ele que o envio descobre o conflito falso (o servidor só difere da base em
-// `generated_until`, porque outro aparelho estendeu a repetição; ver sync.js `push`). `multi`: a ação gravou outros
-// documentos junto (o aviso de conflito verdadeiro diz que a mudança ficou incompleta). Fora da operação, como `bases`.
+// `generated_until`, porque outro aparelho estendeu a repetição; ver sync.js `push`). O `generated_until` guardado é o
+// da última versão vinda do servidor (`sgu`, ver saveMany): é o corte do acerto pós-pull (app.sweepMerged). `multi`: a ação
+// gravou outros documentos junto (o aviso de conflito verdadeiro diz que a mudança ficou incompleta). Fora da operação, como `bases`.
 const getDocs = async (meta) => (await wrap(meta.get('basedocs')))?.value ?? {};
 const RHYTHM = ['frequency', 'interval_n', 'start_date'];
 
@@ -130,21 +131,25 @@ export function saveMany(items) {
       const { kind, id, data, remove: del, auto } = item;
       const cur = await wrap(s.entities.get([kind, id]));
       const rev = 'base' in item ? item.base : cur ? cur.rev : 0;
+      // N2 do re-review do PR #38. `sgu`: o `generated_until` da última versão desta repetição vinda do SERVIDOR. Toda
+      // gravação local o leva adiante (a extensão sem rede muda o `generated_until` da cópia, mas não o que o servidor
+      // tinha); quem grava a versão do servidor (pull, `stale`) grava sem o campo, e aí vale o do próprio documento.
+      const sgu = kind === 'recurrence' && cur ? ('sgu' in cur ? cur.sgu : cur.data.generated_until ?? null) : undefined;
       let op;
       if (del) {
         s.entities.delete([kind, id]);
-        op = { op_id: uuidv7(), kind, id, action: 'delete' };
+        op = { op_id: uuidv7(), kind, id, action: 'delete', ...(auto && { auto }) };
       } else {
         // create: o servidor nunca teve este documento (não havia cópia local, ou o envio anterior foi recusado).
         // Marca só local (não vai no push); replaceAll usa para não recriar o que foi excluído em outro aparelho.
         // Aviso de conflito não conta: nele a cópia local é a do servidor.
         const create = !cur || rej.some((r) => !r.conflict && r.action === 'upsert' && r.kind === kind && r.id === id);
-        s.entities.put({ kind, id, data, rev });
+        s.entities.put({ kind, id, data, rev, ...(sgu !== undefined && { sgu }) });
         op = { op_id: uuidv7(), kind, id, action: 'upsert', data, create, ...(auto && { auto }) };
       }
       const seq = await wrap(s.outbox.add(op));
       if (rev !== undefined) bases[seq] = rev;
-      if (!del && !auto && kind === 'recurrence' && cur && rev !== undefined) docs[seq] = { data: cur.data, multi: items.length > 1 };
+      if (!del && !auto && kind === 'recurrence' && cur && rev !== undefined) docs[seq] = { data: { ...cur.data, generated_until: sgu }, multi: items.length > 1 };
     }
     s.meta.put({ key: 'bases', value: bases });
     s.meta.put({ key: 'basedocs', value: docs });
@@ -302,16 +307,19 @@ export function replaceAll(changes, cursor, g) {
     const ops = await wrap(s.outbox.getAll());
     const manual = new Set(ops.filter((o) => !o.auto).map(key)); // o usuário mexeu neste documento
     const redo = new Set(ops.filter((o) => o.auto && o.kind === 'recurrence' && !manual.has(key(o)) && alive.has(key(o))).map((o) => o.id));
+    const bases = await getBases(s.meta);
+    const docs = await getDocs(s.meta);
+    const drop = (seq) => (s.outbox.delete(seq), delete bases[seq], delete docs[seq]); // quem sai da fila não deixa base para trás
     for (const op of ops) {
       const k = key(op);
       if (op.auto && !manual.has(k) && redo.has(op.kind === 'recurrence' ? op.id : op.data?.recurrence_id)) {
-        s.outbox.delete(op.seq);
+        drop(op.seq);
         continue;
       }
       if (op.action === 'delete') alive.delete(k);
       else if (alive.has(k) || op.create) alive.add(k);
       else {
-        s.outbox.delete(op.seq);
+        drop(op.seq);
         // Fila gravada por versão anterior do app não tem a marca: pode ser criação. Na dúvida a cópia local fica
         // (como qualquer recusado: fora dos saldos, o usuário descarta ou salva de novo) e a mensagem não afirma
         // uma exclusão que talvez não tenha existido.
@@ -333,6 +341,8 @@ export function replaceAll(changes, cursor, g) {
       else s.entities.put({ kind: c.kind, id: c.id, data: c.data, rev: c.rev });
     }
     if (gone.size) s.meta.put({ key: 'rejected', value: [...list, ...gone.values()] });
+    s.meta.put({ key: 'bases', value: bases });
+    s.meta.put({ key: 'basedocs', value: docs });
     s.meta.put({ key: 'cursor', value: cursor });
     s.meta.put({ key: 'revs', value: true });
   });
