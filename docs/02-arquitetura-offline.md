@@ -155,10 +155,15 @@ mexido nela. O app resolve sozinho, sem aviso:
   O `generated_until` guardado nessa base é o da **última versão vinda do servidor**, e não o da cópia local: cada
   repetição da cópia local leva o campo `sgu` (fora de `data`), que as gravações locais carregam adiante e que some
   quando a versão do servidor é gravada (pull, `stale`). Faz diferença quando o aparelho estendeu sem rede antes da ação.
-  **Limitação (issue #39):** se o outro aparelho abriu o app no **mesmo dia** dessa extensão sem rede, a regravação
-  automática chega com conteúdo idêntico ao do servidor (`ok`), a edição do usuário não volta `stale` e o acerto
-  pós-pull não roda: sobra uma ocorrência errada por data que colidiu (valor antigo, data em dobro ou pendente depois do
-  fim). Não cresce com o tempo e já era assim antes do `base_rev`.
+  **Mesmo dia (issue #39):** se o outro aparelho abriu o app no **mesmo dia** dessa extensão sem rede, os dois calculam
+  o mesmo horizonte: a regravação automática chega com conteúdo idêntico ao do servidor (`ok`) e a edição do usuário
+  **não** volta `stale`, mas as ocorrências que o outro aparelho gerou (as daqui voltam `conflict`) não receberam a
+  ação. Por isso a base leva também a marca `ext` quando o `generated_until` da cópia local não é o `sgu` (este
+  aparelho já tinha estendido sozinho), e a edição **confirmada** com essa marca entra em `meta.merged` do mesmo jeito
+  (`db.settle`), junto com `had`: os ids dos lançamentos da repetição, depois do corte, que este aparelho já tinha na
+  hora da confirmação. O acerto pós-pull **não toca** neles (a ação já passou por eles): num aparelho só, ou sem
+  colisão, ele roda e não muda nada. `ext` e `had` são só locais: não vão no push nem nos documentos, e saem junto com
+  `basedocs`/`merged`. Cópia local sem `sgu` (gravada pela versão anterior do app) não é marcada.
 - Se a operação volta `stale` e a versão do servidor **só difere dessa base em `generated_until`** (comparação campo a
   campo, ausente = `null`), ela **fica na fila** e é reenviada no lote seguinte com `base_rev` = `rev` do servidor e o
   **maior `generated_until`** (o que o outro aparelho gerou não é gerado de novo). Se a edição mudou o ritmo
@@ -222,7 +227,11 @@ data final, e a nova) enquanto o aviso espera. "Usar a minha" tira as pendentes 
 é pôr a data final na repetição antiga (tela de Repetições) ou encerrá-la; (c7) o corte do acerto vem de `sgu`, que só
 é renovado quando a versão do servidor é gravada na cópia local: entre o `ok` de um envio e o pull seguinte ele pode
 estar um passo atrás, e o acerto olha também ocorrências que este aparelho já tinha (a ação já passou por elas; só muda
-alguma coisa se a pessoa editou uma delas à mão depois da ação, ou se a ação valia "a partir de" uma data posterior a elas).
+alguma coisa se a pessoa editou uma delas à mão depois da ação, ou se a ação valia "a partir de" uma data posterior a elas);
+(c8) no caso do mesmo dia (issue #39) o acerto só alcança o que chegou **depois** da confirmação da edição (`had`). Se
+as ocorrências do outro aparelho já estavam na cópia local antes disso (ressincronização completa, 409, feita antes do
+envio: aparelho parado além do GC de tombstones, que abriu sem rede, editou, e o outro abriu no mesmo dia), elas ficam
+como nasceram, como era antes da correção; e cópia local sem `sgu` (versão anterior do app) não dispara o acerto.
 (d) A base é a da cópia local na hora de salvar, não a da tela aberta. Se a alteração de outro aparelho chega por sync com o
 formulário do mesmo item aberto, salvar grava por cima sem aviso.
 (e) Sem base conhecida vale "último vence": app anterior em cache, fila gravada por ele, e o que for editado depois da
