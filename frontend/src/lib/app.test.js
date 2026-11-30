@@ -2086,3 +2086,170 @@ test('#38 N5 ritmo mudado no lugar: a ocorrência que o outro aparelho gerou num
   assert.equal(srvPending(id).at(-1).id, tid, 'a de 05/12/2027 é a que o outro aparelho gerou');
   assert.equal(srv.ops.filter((o) => o.action === 'delete' && o.id === tid).length, 0);
 });
+
+// ---------- issue #39: os dois aparelhos geram a mesma data no MESMO dia ----------
+// A abre o app sem rede (estende) e age na repetição; B abre o app no mesmo dia e gera a mesma data, com outro id; A volta.
+// A regravação automática de A chega igual à do servidor (`ok`), a edição não volta `stale`: o acerto pós-pull tem de
+// rodar assim mesmo. Aqui os DOIS aparelhos são o app de verdade: uma cópia local (fake-indexeddb) para cada um.
+async function useDevice(box, name, on = true) {
+  await A.idle();
+  await db.closeDb();
+  globalThis.indexedDB = box[name] ??= new IDBFactory();
+  A.clearApp();
+  online = on;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await settle();
+}
+const R39 = {
+  mensal: { over: { start_date: '2026-08-05' }, from: '2027-03-05' },
+  semanal: { over: { frequency: 'weekly', start_date: '2026-08-05' }, from: '2027-03-03' },
+  diária: { over: { frequency: 'daily', start_date: '2026-11-20' }, from: '2027-03-05' },
+  anual: { over: { frequency: 'yearly', start_date: '2024-12-05' }, from: '2026-12-05' },
+};
+// família → ação: `all` muda todas as pendentes; `from` só de `from` em diante (regra nova); `end` encerra/corta.
+const ACTS39 = {
+  'editar "todas"': ['all', (id, from) => A.editRecurring(tx(id, from), 'all', { amount_cents: 120000 })],
+  'valor pela tela de Repetições': ['all', (id) => A.editRule(id, rule(id).start_date, { amount_cents: 120000 })],
+  '"esta e as próximas"': ['from', (id, from) => A.editRecurring(tx(id, from), 'following', { amount_cents: 120000 })],
+  'valor "a partir de"': ['from', (id, from) => A.editRule(id, from, { amount_cents: 120000 })],
+  'encerrar': ['end', (id) => A.endRecurrence(id)],
+  'data final mais cedo': ['end', (id) => A.editRule(id, rule(id).start_date, { end_date: '2027-06-20' })],
+  'excluir "esta e as próximas"': ['end', (id, from) => A.deleteRecurring(tx(id, from), 'following')],
+};
+const anon = (list) => list.map(({ id, ...x }) => x).sort((a, b) => (a.recurrence_id + a.date).localeCompare(b.recurrence_id + b.date));
+const metaEmpty = async (who) => {
+  for (const k of ['bases', 'basedocs', 'merged']) assert.deepEqual(await db.getMeta(k, {}), {}, `${who}: meta.${k} vazio no fim`);
+};
+
+for (const [ritmo, { over, from }] of Object.entries(R39)) for (const [acao, [fam, act]] of Object.entries(ACTS39)) for (const depois of [0, 1]) {
+  test(`#39 (${ritmo}) A estende sem rede e faz ${acao}; B abre ${depois ? 'no dia seguinte' : 'no mesmo dia'}: nenhuma ocorrência errada`, async (t) => {
+    clock(t);
+    srv = fakeServer(true);
+    const box = {};
+    await useDevice(box, 'A');
+    await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+    await A.createRecurrence({ ...RULE, amount_cents: 100000, ...over });
+    const id = app.recurrences[0].id;
+    await A.setPaid(occ(id)[0], true); // uma efetivada: ninguém pode tocá-la
+    await settle();
+    const paga = plain(app.transactions.filter((x) => x.status === 'paid'));
+    await useDevice(box, 'B');
+    assert.equal(app.transactions.length, srv.live('transaction').length, 'B em dia com o servidor');
+
+    at(t, 2026, 12, 6);
+    await useDevice(box, 'A', false); // A abre o app sem rede: ele mesmo estende
+    assert.equal(rule(id).generated_until, '2027-12-06');
+    assert.ok(occ(id).at(-1).date > H, 'A estendeu offline antes da ação');
+    const antes = plain(app.transactions);
+    await act(id, from);
+    const queria = { txs: anon(plain(app.transactions)), recs: plain(app.recurrences) }; // o que o usuário deixou em A
+    const fim = rule(id).end_date;
+
+    if (depois) at(t, 2026, 12, 7);
+    await useDevice(box, 'B'); // B abre o app: gera as mesmas datas, com outro id, e envia
+    assert.ok(srvRule(id).generated_until >= '2027-12-06' && srv.live('transaction').some((x) => x.date > H), 'B gerou a data nova');
+    assert.equal(srvRule(id).amount_cents, 100000, 'a ação de A ainda não chegou');
+
+    const check = async (quando) => {
+      for (const who of ['A', 'B', 'A']) await useDevice(box, who); // A envia, B recebe, A recebe o que B tiver enviado
+      for (const who of ['A', 'B']) {
+        await useDevice(box, who);
+        assert.equal(await db.pending(), 0, `${quando} ${who}: fila vazia`);
+        assert.deepEqual(plain(app.rejected), [], `${quando} ${who}: zero avisos`);
+        assert.deepEqual(plain(app.transactions), srv.live('transaction'), `${quando} ${who}: lançamentos iguais ao servidor`);
+        assert.deepEqual(plain(app.recurrences), srv.live('recurrence'), `${quando} ${who}: repetições iguais ao servidor`);
+        await metaEmpty(`${quando} ${who}`);
+      }
+      const txs = srv.live('transaction');
+      const recs = srv.live('recurrence');
+      const pend = txs.filter((x) => x.status === 'pending');
+      const limite = fam === 'end' ? fim : horizon(todayISO());
+      const esperadas = occurrences({ frequency: 'monthly', interval_n: 1, end_date: null, ...over }, over.start_date, limite);
+      assert.deepEqual(txs.map((x) => x.date).sort(), esperadas, `${quando}: uma por data, sem dobro, sem buraco${fam === 'end' ? ', nada depois do fim' : ''}`);
+      assert.deepEqual(plain(txs.filter((x) => x.status === 'paid')), paga, `${quando}: efetivada intacta`);
+      assert.deepEqual(recs.map(({ generated_until, ...r }) => r), queria.recs.map(({ generated_until, ...r }) => r), `${quando}: as repetições são as que A deixou`);
+      if (fam === 'all') assert.deepEqual([...new Set(pend.map((x) => x.amount_cents))], [120000], `${quando}: nenhuma pendente com o valor antigo`);
+      if (fam === 'from') {
+        assert.deepEqual(plain(txs.filter((x) => x.date < from)), antes.filter((x) => x.date < from), `${quando}: anteriores ao "a partir de" intactas`);
+        const nova = recs.find((r) => r.id !== id);
+        assert.deepEqual([...new Set(pend.filter((x) => x.date >= from).map((x) => `${x.amount_cents} ${x.recurrence_id === nova.id}`))], ['120000 true'], `${quando}: de "a partir de" em diante, valor novo na repetição nova`);
+      }
+      if (fam === 'end') assert.deepEqual(plain(txs), antes.filter((x) => x.date <= fim), `${quando}: o que ficou não mudou; nenhuma pendente depois do fim`);
+      return txs;
+    };
+    const txs = await check('na volta');
+    if (!depois) assert.deepEqual(anon(txs), queria.txs, 'o servidor ficou como A deixou (só mudam os ids das datas que colidiram)');
+    at(t, 2027, 2, 6);
+    await check('+2 meses');
+    at(t, 2027, 6, 6);
+    await check('+6 meses');
+  });
+}
+
+// Um aparelho só (sem gêmeas): estendeu sem rede, agiu e sincronizou. O acerto pós-pull não tem nada a completar.
+for (const [acao, [, act]] of Object.entries(ACTS39)) {
+  test(`#39 aparelho só, estendeu sem rede e fez ${acao}: o acerto pós-pull não muda nada`, async (t) => {
+    const id = await deviceA(t);
+    await A.createRecurrence({ ...RULE, description: 'Luz', start_date: '2026-08-05', amount_cents: 5000 }); // outra repetição
+    await A.setPaid(tx(id, '2026-08-05'), true);
+    online = true;
+    await settle();
+    online = false;
+    at(t, 2026, 12, 6);
+    await settle(); // sem rede: estende
+    assert.equal(tx(id, '2027-12-05')?.status, 'pending', 'estendeu offline antes da ação');
+    await act(id, '2027-03-05');
+    // depois da ação, mexe à mão numa ocorrência que nasceu na extensão sem rede (se a ação a deixou) e numa anterior
+    const nova = app.transactions.find((x) => x.date === '2027-12-05' && x.description === 'Aluguel');
+    if (nova) await A.saveTx(nova.id, { amount_cents: 77700, notes: 'valor próprio' });
+    await A.saveTx(tx(id, '2026-09-05').id, { amount_cents: 88800 });
+    assert.ok((await db.nextOps(1e5)).some((o) => o.base?.ext), 'a edição da repetição foi marcada');
+    const queria = { txs: plain(app.transactions), recs: plain(app.recurrences) };
+    online = true;
+    await once();
+    assert.equal(await db.pending(), 0, 'o acerto não enfileirou nada');
+    await settle();
+    assert.deepEqual(plain(app.rejected), []);
+    assert.deepEqual(plain(app.transactions), queria.txs, 'nenhum lançamento mudou, nasceu nem saiu');
+    assert.deepEqual(plain(app.recurrences), queria.recs);
+    assert.deepEqual(srv.live('transaction'), queria.txs);
+    assert.equal(srv.ops.filter((o) => o.kind === 'transaction' && o.id === nova?.id && o.data?.amount_cents !== 77700 && o.data?.notes).length, 0);
+    await metaEmpty('aparelho só');
+  });
+}
+
+test('#39 a marca de "já tinha estendido" é local: não vai no push nem no documento; some com a fila; cópia sem `sgu` não marca', async (t) => {
+  const id = await deviceA(t);
+  at(t, 2026, 12, 6);
+  await settle(); // sem rede: estende
+  // cópia gravada pela versão anterior do app: sem `sgu` (o `generated_until` local é tudo o que se sabe)
+  const raw = await new Promise((ok) => { const r = indexedDB.open('financas', 1); r.onsuccess = () => ok(r.result); });
+  const store = () => raw.transaction('entities', 'readwrite').objectStore('entities');
+  const got = await new Promise((ok) => { const r = store().get(['recurrence', id]); r.onsuccess = () => ok(r.result); });
+  assert.equal(got.sgu, '2027-11-27', 'esta versão guarda o generated_until do servidor');
+  const { sgu, ...old } = got;
+  await new Promise((ok) => { store().put(old).onsuccess = ok; });
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  assert.equal((await db.nextOps(1e5)).some((o) => o.base?.ext), false, 'sem `sgu` não há como saber: não marca');
+  await new Promise((ok) => { store().put(got).onsuccess = ok; });
+  raw.close();
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 130000 });
+  assert.equal((await db.nextOps(1e5)).filter((o) => o.base?.ext).length, 1);
+  await db.resetLocal();
+  assert.equal(await db.getMeta('basedocs'), null, '"começar do zero" limpa');
+  await A.reload();
+});
+
+test('#39 a marca não sai do aparelho: nada dela no que o servidor recebe nem nos documentos', async (t) => {
+  const id = await deviceA(t);
+  at(t, 2026, 12, 6);
+  await settle();
+  await A.editRecurring(tx(id, '2027-03-05'), 'all', { amount_cents: 120000 });
+  online = true;
+  await settle();
+  const sent = JSON.stringify(srv.ops);
+  for (const k of ['"ext"', '"sgu"', '"base"', '"multi"']) assert.equal(sent.includes(k), false, `${k} não vai no push`);
+  assert.equal(JSON.stringify([...srv.rows.values()]).includes('"ext"'), false);
+  assert.equal(JSON.stringify(plain(app.recurrences)).includes('"ext"'), false);
+  await metaEmpty('depois do envio');
+});
