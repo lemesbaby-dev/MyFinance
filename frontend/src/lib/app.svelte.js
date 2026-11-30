@@ -142,14 +142,16 @@ const sweepLost = () => serial(async () => {
   const lost = await db.getMeta('lost', {});
   const ids = Object.keys(lost);
   if (!ids.length || (await db.pending())) return; // a fila ainda pode ter operação dessas ocorrências: fica para a próxima
-  const txs = await db.list('transaction');
+  const txs = await db.listRev('transaction'); // com o rev lido: é a base da reaplicação (como em extendRecurrences)
   const items = [];
   const notices = [];
   for (const id of ids) {
     const { base, data } = lost[id];
-    const t = txs.find((x) => x.recurrence_id === base.recurrence_id && x.date === base.date);
-    if (!t || txs.some((x) => x.id === id) || (data && same(doc(t), data))) continue;
-    if (same(doc(t), base)) items.push(data ? put('transaction', t.id, data) : del('transaction', t.id));
+    const [t, rev] = txs.find(([x]) => x.recurrence_id === base.recurrence_id && x.date === base.date) ?? [];
+    if (!t || txs.some(([x]) => x.id === id) || (data && same(doc(t), data))) continue;
+    // base: se um pull mudar a ocorrência entre esta leitura e a gravação, o servidor responde `stale` (aviso) em vez de
+    // a reaplicação passar por cima do outro aparelho (S1 do review do PR #43)
+    if (same(doc(t), base)) items.push({ ...(data ? put('transaction', t.id, data) : del('transaction', t.id)), base: rev });
     else notices.push(data
       ? { kind: 'transaction', id: t.id, action: 'upsert', label: data.description ?? '', conflict: true, data, error: 'mudou em outro aparelho antes de a sua alteração chegar; ficou valendo a de lá' }
       : { kind: 'transaction', id: t.id, action: 'delete', label: t.description ?? '', conflict: true, error: 'mudou em outro aparelho antes de a sua exclusão chegar; não foi excluído' });

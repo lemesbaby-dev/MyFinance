@@ -89,6 +89,7 @@ async function push(g) {
     let keep = []; // edições de repetição em conflito falso: ficam na fila e vão de novo, uma vez (ver db.settle)
     const kept = (k) => keep.some((x) => x.kind + '/' + x.id === k);
     let reset = false;
+    const held = new Set(); // lançamentos cuja criação vai de novo (abaixo): as operações seguintes deles esperam junto
     for (const op of ops) {
       const r = byId.get(op.op_id);
       if (!r) continue; // sem resposta: continua na fila
@@ -106,8 +107,11 @@ async function push(g) {
         keep = keep.filter((x) => x.kind + '/' + x.id !== key);
       }
       // Lançamento novo recusado como duplicado ou "além do fim" de uma repetição cuja edição ainda vai ser reenviada
-      // (ex.: a data final foi adiada, mas o servidor ainda tem a antiga): vai de novo depois dela, uma vez.
-      if (r.status === 'conflict' && kept('recurrence/' + op.data?.recurrence_id)) continue;
+      // (ex.: a data final foi adiada, mas o servidor ainda tem a antiga): vai de novo depois dela, uma vez. Com ele ficam
+      // TODAS as operações seguintes do mesmo lançamento, qualquer que seja a resposta (B1 do review do PR #43): a exclusão
+      // não tem `data` e volta `ok`; se saísse da fila aqui, no reenvio o acerto da issue #41 (db.settle, `lost`) acharia só
+      // o que veio antes dela (efetivar) e o aplicaria na ocorrência do outro aparelho.
+      if (held.has(key) || (r.status === 'conflict' && kept('recurrence/' + op.data?.recurrence_id))) { held.add(key); continue; }
       // aplicada: a cópia local e as próximas operações do documento passam a partir do rev que ela deixou.
       // dup sem rev = outro aparelho mexeu depois: as próximas mantêm a base antiga (e o servidor acusa o conflito).
       if (r.status === 'ok' || (r.status === 'dup' && r.rev !== undefined)) acked.push({ ...ref, seq: op.seq, rev: r.rev });

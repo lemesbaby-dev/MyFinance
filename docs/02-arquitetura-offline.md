@@ -204,8 +204,9 @@ operações do usuário sobre X iam junto: a edição também volta `conflict` (
 - **Depois da sincronização completa** (`sweepLost`, com a fila vazia, antes de `sweepMerged`): o app procura a
   ocorrência que ficou, pela mesma `recurrence_id` e mesma data de `base`.
   - Se ela está **como foi gerada** (igual a `base`, campo a campo), recebe o resultado do usuário, como uma gravação
-    normal dele: upsert com `data`, ou exclusão, com `base_rev`. Se ela mudar no outro aparelho antes de essa gravação
-    chegar, o servidor responde `stale` e vira o aviso de sempre.
+    normal dele: upsert com `data`, ou exclusão, com `base_rev` (o rev que o acerto **leu**, como em
+    `extendRecurrences`: um pull entre a leitura e a gravação não muda a base). Se ela mudar no outro aparelho antes de
+    essa gravação chegar, o servidor responde `stale` e vira o aviso de sempre.
   - Se ela **mudou** lá (foi efetivada, editada, ou nasceu de uma regra com outro valor), **nada é gravado**: a versão
     do usuário vira aviso em *Mais › Mudou em outro aparelho*, com as duas saídas ("Usar a minha"/"Excluir" ou "Deixar
     como está").
@@ -222,9 +223,17 @@ operações do usuário sobre X iam junto: a edição também volta `conflict` (
 ⚠️ **Limitações**: (1) o acerto só roda no aparelho que agiu, depois de uma sincronização completa; até lá a ocorrência
 que ficou aparece como nasceu. (2) Ocorrência **movida de data** sem rede entra sozinha na data nova e a do outro
 aparelho fica na data antiga: são duas, visíveis, e a pessoa exclui a que sobra. (3) Com edição da repetição inteira e
-ação "só esta" na mesma ocorrência, o acerto da repetição (`sweepMerged`) espera a sincronização seguinte. (4) Ocorrência
+ação "só esta" na mesma ocorrência, o acerto da repetição (`sweepMerged`) espera a sincronização seguinte. Na ordem
+inversa (a repetição foi editada sem rede **antes** de a ocorrência nascer), a edição volta conflito falso e é reenviada;
+a criação de X espera por ela na fila, e **todas** as operações do usuário sobre X esperam junto (`held` em `sync.js`,
+B1 do review do PR #43: a exclusão não tem `data`, volta `ok` e, se saísse da fila antes, o acerto aplicaria só o que
+veio antes dela). Se a edição mudou só a data final, a ação é aplicada em Y; se mudou valor, descrição, conta ou
+categoria, X nasceu diferente de Y e a ação vira **aviso** (de alteração ou de exclusão), não aplicação direta. (4) Ocorrência
 pendente gerada além do encerramento feito em outro aparelho continua descartada com a edição (não há ocorrência que
-tenha ficado; ver limitação (2) de "Regra de recorrência escrita por cópia antiga").
+tenha ficado; ver limitação (2) de "Regra de recorrência escrita por cópia antiga"). (5) Marca presa (o envio de A fechou
+e o pull caiu): o acerto procura a ocorrência por repetição e data, então, se nesse intervalo B **exclui Y e move outra
+ocorrência para a mesma data**, a ação de A vale nela, sem aviso; se B **só exclui Y**, a edição de A some sem aviso
+(no resto do app isso seria "foi excluído em outro aparelho"). Muito improvável.
 
 **Compatibilidade**
 

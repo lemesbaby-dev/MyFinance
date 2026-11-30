@@ -2295,7 +2295,8 @@ const ACTS41 = {
   'editar e efetivar': [async (x) => { await A.saveTx(x.id, EDIT41); await A.setPaid(app.transactions.find((y) => y.id === x.id), true); }, { ...EDIT41, ...PAID41 }],
 };
 // Devolve { box, id, x }: A sem rede, em 06/12, com a ocorrência nova `x` (data `date`) que só ele tem.
-async function offline41(t, over, date) {
+// `first`: o que A faz na repetição, já sem rede, ANTES de a ocorrência nascer (review do PR #43, B1).
+async function offline41(t, over, date, first) {
   clock(t);
   srv = fakeServer(true);
   const box = {};
@@ -2305,6 +2306,7 @@ async function offline41(t, over, date) {
   const id = app.recurrences[0].id;
   await settle();
   await useDevice(box, 'B');
+  if (first) { await useDevice(box, 'A', false); await first(id); }
   at(t, 2026, 12, 6);
   await useDevice(box, 'A', false);
   const x = tx(id, date);
@@ -2435,4 +2437,111 @@ test('#41 a marca é local: "começar do zero" limpa', async () => {
   await db.setMeta('lost', { x: { base: {}, data: null } });
   await db.resetLocal();
   assert.equal(await db.getMeta('lost'), null);
+});
+
+// ---------- review do PR #43 ----------
+
+// B1: a repetição é editada sem rede ANTES de a ocorrência nascer. A edição volta conflito falso e vai de novo; a criação
+// de X espera por ela na fila, e TODAS as operações de X têm de esperar junto. A exclusão não tem `data`: se saísse da
+// fila no 1º envio, o acerto acharia só o "efetivar" (ou nada) e EFETIVARIA a ocorrência do outro aparelho (ou a deixaria).
+const FIRST41 = {
+  'data final': (id) => A.editRule(id, rule(id).start_date, { end_date: '2028-06-30' }),
+  'valor em "todas"': (id) => A.editRecurring(occ(id).find((o) => o.status === 'pending'), 'all', { amount_cents: 120000 }),
+};
+const DEL41 = {
+  'excluir "só esta"': (x) => A.deleteRecurring(x, 'one'),
+  'efetivar e excluir "só esta"': async (x) => { await A.setPaid(x, true); await A.deleteRecurring(app.transactions.find((o) => o.id === x.id), 'one'); },
+};
+// [ritmo, edição da repetição no passo 1, ação em X, Y nasceu diferente de X (aviso de exclusão em vez de excluir)]
+for (const [ritmo, antes, acao, aviso] of [
+  ['mensal', 'data final', 'efetivar e excluir "só esta"', 0],
+  ['diária', 'data final', 'excluir "só esta"', 0],
+  ['mensal', 'valor em "todas"', 'excluir "só esta"', 1],
+  ['mensal', 'valor em "todas"', 'efetivar e excluir "só esta"', 1],
+]) {
+  test(`#43 B1 (${ritmo}) ${antes} editada sem rede antes de a ocorrência nascer, depois ${acao}: ${aviso ? 'aviso de exclusão' : 'a que ficou é excluída'}, nunca efetivada`, async (t) => {
+    const s = await offline41(t, ...R41[ritmo], FIRST41[antes]);
+    await DEL41[acao](s.x);
+    const y = await back41(s);
+    assert.deepEqual(app.rejected.map((r) => [r.id, r.action, r.conflict]), aviso ? [[y.id, 'delete', true]] : []);
+    await settled41(s, aviso);
+    assert.equal(srv.ops.some((o) => o.id === y.id && o.data?.status === 'paid'), false, 'a ocorrência de B nunca é efetivada');
+    if (aviso) {
+      assert.deepEqual(srvTx(y.id), { ...y, amount_cents: 120000 }, 'fica pendente (com o valor novo da repetição) até o usuário escolher');
+      await A.keepMine(0);
+      await settled41(s);
+    }
+    assert.equal(srvTx(y.id), undefined, 'excluída');
+    assert.equal(srv.live('transaction').some((o) => o.recurrence_id === s.id && o.date === s.x.date), false, 'a data excluída não volta');
+  });
+}
+
+// S1: um pull cai entre a leitura e a gravação do acerto (outro `sync` disparado por `online`/`visibilitychange`). A
+// reaplicação tem de subir com o rev que o acerto LEU: o servidor responde `stale` e vira aviso, em vez de passar por cima.
+test('#43 S1 pull entre a leitura e a gravação do acerto: a reaplicação vira aviso, a edição do outro aparelho fica', async (t) => {
+  const id = await deviceA(t);
+  const { id: yid, ...y } = tx(id, '2027-03-05');
+  await db.setMeta('lost', { x: { base: y, data: { ...y, ...PAID41 } } });
+  const raw = await db.openDb();
+  const open = raw.transaction.bind(raw);
+  let step = 0; // 0 → 1: o acerto leu `meta.lost`; 1 → 2: abriu a leitura dos lançamentos (o pull entra logo atrás dela)
+  let pulled;
+  raw.transaction = (names, mode) => {
+    const tr = open(names, mode);
+    if (step === 1 && names[0] === 'entities') {
+      step = 2;
+      srv.put('transaction', yid, { ...y, amount_cents: 99900 }); // B edita a ocorrência
+      pulled = db.applyChanges([srv.rows.get('transaction/' + yid)], srv.rev);
+    }
+    if (step === 0 && names[0] === 'meta') {
+      const store = tr.objectStore.bind(tr);
+      tr.objectStore = (n) => { const st = store(n); const get = st.get.bind(st); st.get = (k) => (k === 'lost' && step === 0 && (step = 1), get(k)); return st; };
+    }
+    return tr;
+  };
+  online = true;
+  await settle();
+  await pulled;
+  assert.equal(step, 2, 'o pull entrou no meio do acerto');
+  assert.deepEqual(srvTx(yid), { id: yid, ...y, amount_cents: 99900 }, 'a edição de B não foi sobrescrita');
+  assert.deepEqual(app.rejected.map((r) => [r.id, r.action, r.conflict]), [[yid, 'upsert', true]]);
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  assert.equal(await db.pending(), 0);
+});
+
+// Lacunas de teste do review (item 5): mutações que sobreviviam.
+test('#43 (a) sem ação do usuário e a que ficou foi efetivada no outro aparelho: duplicata só descartada, zero avisos', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  const y = await back41(s, (o) => A.setPaid(o, true));
+  await settled41(s);
+  assert.deepEqual(srvTx(y.id), { ...y, ...PAID41 });
+});
+
+test('#43 (b) efetivar a ocorrência e encurtar a repetição: a efetivação chega antes do acerto da repetição, que só tira pendentes', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.setPaid(s.x, true);
+  await A.editRule(s.id, rule(s.id).start_date, { end_date: '2027-06-20' });
+  const y = await back41(s);
+  await settled41(s);
+  assert.deepEqual(srvTx(y.id), { ...y, ...PAID41 }, 'efetivada na ocorrência de B, que não sai com as pendentes além do fim');
+});
+
+test('#43 (c) gravação do usuário durante a sincronização: o acerto espera a fila esvaziar', async (t) => {
+  const s = await offline41(t, ...R41.mensal);
+  await A.setPaid(s.x, true);
+  await useDevice(s.box, 'B');
+  const y = srv.live('transaction').find((o) => o.recurrence_id === s.id && o.date === s.x.date);
+  await useDevice(s.box, 'A', false);
+  const handle = srv.handle;
+  let late; // o usuário grava outra coisa enquanto o pull está em andamento
+  srv.handle = (url, init) => { if (init.method !== 'POST') late ??= db.save('account', 'acc2', { name: 'Poupança', type: 'savings', initial_balance_cents: 0, archived: false }); return handle(url, init); };
+  online = true;
+  await once();
+  await late;
+  srv.handle = handle;
+  assert.equal(await db.pending(), 1, 'a sincronização terminou com a fila ocupada');
+  assert.deepEqual(Object.keys(await db.getMeta('lost', {})), [s.x.id], 'a marca fica para a próxima');
+  assert.deepEqual(srvTx(y.id), y, 'nada gravado na ocorrência de B ainda');
+  await settled41(s);
+  assert.deepEqual(srvTx(y.id), { ...y, ...PAID41 });
 });
