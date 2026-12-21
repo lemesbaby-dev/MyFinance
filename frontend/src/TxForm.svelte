@@ -1,6 +1,7 @@
 <script>
+  import { untrack } from 'svelte';
   import { app, saveTx, deleteTx, createInstallments, createRecurrence, editRecurring } from './lib/app.svelte.js';
-  import { MAX_INSTALLMENTS, MAX_INTERVAL, isValidISO, todayISO } from './lib/finance.js';
+  import { MAX_INSTALLMENTS, MAX_INTERVAL, isValidISO, todayISO, recentDescriptions, lastByDescription, lastChoice } from './lib/finance.js';
   import Scope from './Scope.svelte';
   import FormSheet from './ui/FormSheet.svelte';
   import Segmented from './ui/Segmented.svelte';
@@ -14,10 +15,14 @@
   // tx = lançamento existente (edição); sem tx = novo. repeating: o novo já abre repetindo (subaba Repetições).
   let { tx = null, onclose, repeating = false } = $props();
 
+  const LAST = 'mf.last';
+  // Novo lançamento abre com o último tipo e conta usados; edição nunca.
+  /* svelte-ignore state_referenced_locally */
+  const last = tx ? null : lastChoice((() => { try { return localStorage.getItem(LAST); } catch { return null; } })(), app.accounts);
   const editing = $derived(!!tx);
   const recurring = $derived(!!tx?.recurrence_id);
   /* svelte-ignore state_referenced_locally */
-  let kind = $state(tx?.kind ?? 'expense');
+  let kind = $state(tx?.kind ?? last.kind);
   /* svelte-ignore state_referenced_locally */
   let amount = $state(tx?.amount_cents ?? 0); // centavos (MoneyInput)
   /* svelte-ignore state_referenced_locally */
@@ -25,9 +30,9 @@
   /* svelte-ignore state_referenced_locally */
   let date = $state(tx?.date ?? todayISO());
   /* svelte-ignore state_referenced_locally */
-  let accountId = $state(tx?.account_id ?? app.accounts.find((a) => !a.archived)?.id);
+  let accountId = $state(tx?.account_id ?? last.accountId);
   /* svelte-ignore state_referenced_locally */
-  let toAccountId = $state(tx?.transfer_account_id ?? app.accounts.filter((a) => !a.archived)[1]?.id);
+  let toAccountId = $state(tx?.transfer_account_id ?? app.accounts.find((a) => !a.archived && a.id !== accountId)?.id);
   /* svelte-ignore state_referenced_locally */
   let categoryId = $state(tx?.category_id ?? '');
   /* svelte-ignore state_referenced_locally */
@@ -53,6 +58,19 @@
   const repeats = $derived(!editing && kind !== 'transfer' && repeat !== 'none');
   const accOpts = $derived(accounts.map((a) => [a.id, a.name]));
   const catOpts = $derived([['', 'Sem categoria'], ...cats.map((c) => [c.id, c.name])]);
+  const suggestions = $derived(editing ? [] : recentDescriptions(app.transactions));
+  // Descrição igual a uma já usada e categoria ainda vazia: copia categoria e conta da mais recente.
+  $effect(() => {
+    const d = description, k = kind;
+    if (editing || k === 'transfer') return;
+    untrack(() => {
+      if (categoryId) return;
+      const hit = lastByDescription(app.transactions, d, k);
+      if (!hit) return;
+      if (cats.some((c) => c.id === hit.category_id)) categoryId = hit.category_id;
+      if (accounts.some((a) => a.id === hit.account_id && !a.archived)) accountId = hit.account_id;
+    });
+  });
   const err = (f) => (errField === f ? error : '');
   const doneLabel = $derived(kind === 'income' ? 'Já recebi' : kind === 'transfer' ? 'Já transferi' : 'Já paguei');
 
@@ -86,6 +104,7 @@
     busy = true; error = ''; errField = '';
     try {
       const undo = await fn();
+      if (!editing) try { localStorage.setItem(LAST, JSON.stringify({ kind, accountId })); } catch { /* sem armazenamento: só não lembra */ }
       onclose();
       toast('Lançamento salvo', { tone: 'ok', ...(undo && { actionLabel: 'Desfazer', onaction: () => undo().catch(() => {}) }) });
     } catch (e) { error = e.message; errField = e.field ?? ''; } finally { busy = false; }
@@ -122,7 +141,8 @@
   <Segmented label="Tipo" options={KINDS} bind:value={kind} onchange={() => { categoryId = ''; installments = 1; repeat = 'none'; }} />
 
   <MoneyInput label="Valor (R$)" bind:value={amount} error={err('amount')} />
-  <TextInput label="Descrição" bind:value={description} maxlength="200" placeholder={kind === 'income' ? 'Ex.: Salário' : 'Ex.: Aluguel'} error={err('description')} />
+  <TextInput label="Descrição" bind:value={description} maxlength="200" placeholder={kind === 'income' ? 'Ex.: Salário' : 'Ex.: Aluguel'} error={err('description')} list={suggestions.length ? `${uid}-desc` : undefined} />
+  {#if suggestions.length}<datalist id="{uid}-desc">{#each suggestions as s (s)}<option value={s}></option>{/each}</datalist>{/if}
   <DatePicker label={kind === 'income' ? 'Data de recebimento' : 'Vencimento'} bind:value={date} error={err('date')} />
 
   <Select label={kind === 'transfer' ? 'Sai da conta' : 'Conta'} bind:value={accountId} options={accOpts} />

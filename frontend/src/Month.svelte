@@ -25,6 +25,7 @@
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
   import { toast } from './ui/toast.js';
+  import { moneyText } from './ui/money.js';
   import { rowState, groupByDate, catOf, catMap, catGlyph, reduced, haptic } from './ui/logic.js';
 
   const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
@@ -69,6 +70,19 @@
   const hasAccounts = $derived(app.accounts.some((a) => !a.archived));
   const days = $derived(groupByDate(view.rows));
   const spending = $derived(view.spending.map((s) => ({ label: s.category_id ? catName(s.category_id) : 'Sem categoria', cents: s.cents, n: s.category_id ? catOf(s.category_id, catColor) : 10 })));
+
+  const closed = $derived(filter === 'all' && !found && month < monthOf(today) && view.result_cents > 0
+    ? `${label.split(' ')[0]} fechou com ${moneyText(view.result_cents, 'income')}. Bom mês.` : '');
+  const go = (d) => { dir = d; month = shiftMonth(month, d); };
+
+  // Atalhos de teclado: N = novo, ←/→ = mês. Fora de campo, sem modificador e sem diálogo/menu aberto.
+  function onkey(e) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const el = e.target;
+    if (el?.isContentEditable || el?.closest?.('input, textarea, select') || document.querySelector('[role="dialog"], [role="menu"]')) return;
+    if (e.key?.toLowerCase() === 'n' && hasAccounts) { e.preventDefault(); form = { repeating: sub === 'rec' }; }
+    else if (sub === 'tx' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); go(e.key === 'ArrowLeft' ? -1 : 1); }
+  }
 
   const accName = (id) => app.accounts.find((a) => a.id === id)?.name ?? '';
   const catName = (id) => app.categories.find((c) => c.id === id)?.name ?? '';
@@ -128,7 +142,7 @@
   ];
 </script>
 
-<svelte:window onfocus={refreshToday} />
+<svelte:window onfocus={refreshToday} onkeydown={onkey} />
 <svelte:document onvisibilitychange={refreshToday} />
 
 {#snippet row(t, withDate)}
@@ -158,7 +172,7 @@
 {:else}
 <BalanceHero now={nowBal.current_cents} forecast={bal.projected_cents} {done} {todo} forecastLabel="Previsto até {shortDate(until)}" />
 
-<MonthNav {label} {dir} onprev={() => ((dir = -1), (month = shiftMonth(month, -1)))} onnext={() => ((dir = 1), (month = shiftMonth(month, 1)))} />
+<MonthNav {label} {dir} onprev={() => go(-1)} onnext={() => go(1)} />
 
 <div class="bar" bind:this={bar}>
   <Segmented label="Mostrar" options={FILTERS} bind:value={filter} onchange={setFilter} />
@@ -180,6 +194,7 @@
     <Stat label="Despesas" cents={view.expense_cents} kind="expense" />
     <Stat label="Resultado" cents={view.result_cents} />
   </div>
+  {#if closed}<p class="closed">{closed}</p>{/if}
 </Card>
 
 {#if error}<Banner tone="danger" icon="alert">{error}</Banner>{/if}
@@ -195,6 +210,8 @@
   {#if view.rows.length === 0}
     {#if found}
       <EmptyState title="Nada encontrado" text="Nenhum lançamento deste mês bate com a busca e os filtros." actionLabel="Limpar filtros" onaction={clearFind} />
+    {:else if filter === 'all' && hasAccounts}
+      <EmptyState title="Nada por aqui ainda" text="Quando você lançar algo neste mês, aparece aqui." actionLabel="Novo lançamento" onaction={() => (form = {})} />
     {:else}
       <EmptyState title={hasAccounts ? 'Nada neste filtro' : 'Nenhuma conta ainda'} text={hasAccounts ? 'Use “Lançar” para registrar.' : 'Crie uma conta na aba Contas para começar.'} />
     {/if}
@@ -219,7 +236,7 @@
 {/key}
 {/if}
 
-{#if hasAccounts}<div class="fab"><Button onclick={() => (form = { repeating: sub === 'rec' })}><Icon name="plus" />{sub === 'rec' ? 'Nova repetição' : 'Lançar'}</Button></div>{/if}
+{#if hasAccounts}<div class="fab"><Button aria-keyshortcuts="N" onclick={() => (form = { repeating: sub === 'rec' })}><Icon name="plus" />{sub === 'rec' ? 'Nova repetição' : 'Lançar'}<kbd aria-hidden="true">N</kbd></Button></div>{/if}
 {#if finding}
   <Sheet title="Buscar e filtrar" onclose={() => (finding = false)}>
     <TextInput label="Buscar" placeholder="Descrição ou notas" bind:value={find.q} autocomplete="off" />
@@ -252,5 +269,8 @@
   .acts { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); }
   .list { display: flex; flex-direction: column; gap: var(--space-2); }
   .mv { display: flex; flex-direction: column; gap: var(--space-4); }
+  .closed { margin: var(--space-3) 0 0; font-size: var(--fs-2); color: var(--text-muted); }
+  .fab kbd { display: none; font: var(--fw-bold) var(--fs-1)/var(--lh-tight) var(--font-text); padding: 0 var(--space-1); border: var(--bw-1) solid currentColor; border-radius: var(--radius-1); opacity: 0.7; }
+  @media (hover: hover) { .fab kbd { display: inline-block; } }
   .fab { position: fixed; right: var(--space-4); bottom: calc(var(--tabbar-h) + var(--space-3) + env(safe-area-inset-bottom)); z-index: var(--z-sticky); box-shadow: var(--shadow-lift); border-radius: var(--radius-pill); }
 </style>
