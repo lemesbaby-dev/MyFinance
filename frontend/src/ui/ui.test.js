@@ -169,3 +169,21 @@ test('groupByDate agrupa dias consecutivos; catOf é estável e 1..9', () => {
   assert.deepEqual(groupByDate([]), []);
   for (const id of ['x', 'abc-123', '', null]) { const n = catOf(id); assert.ok(n >= 1 && n <= 9); assert.equal(n, catOf(id)); }
 });
+
+import { haptic } from './logic.js';
+test('haptic: vibra com suporte; nada sem suporte ou com movimento reduzido', () => {
+  const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const calls = [];
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+    haptic(10); // sem vibrate: não quebra
+    Object.defineProperty(globalThis, 'navigator', { value: { vibrate: (p) => calls.push(p) }, configurable: true });
+    haptic(10);
+    globalThis.matchMedia = () => ({ matches: true });
+    haptic([8, 40, 8]);
+    assert.deepEqual(calls, [10]);
+  } finally {
+    delete globalThis.matchMedia;
+    if (nav) Object.defineProperty(globalThis, 'navigator', nav);
+  }
+});

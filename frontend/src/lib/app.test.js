@@ -2545,3 +2545,22 @@ test('#43 (c) gravação do usuário durante a sincronização: o acerto espera 
   await settled41(s);
   assert.deepEqual(srvTx(y.id), { ...y, ...PAID41 });
 });
+
+test('#44 desfazer exclusão: volta com id novo e o mesmo conteúdo, e o servidor fica com ela', async () => {
+  srv = fakeServer(true);
+  online = true;
+  await A.init({ id: 'u1', email: 'a@x.com' });
+  await A.saveAccount('acc', { name: 'Conta', type: 'checking', initial_balance_cents: 0 });
+  const id = await A.saveTx(null, { description: 'Mercado', amount_cents: 4590, date: todayISO(), account_id: 'acc', notes: 'feira', status: 'paid', paid_at: todayISO() });
+  await settle();
+  const t = { ...app.transactions.find((x) => x.id === id) };
+  await A.deleteTx(t);
+  await settle(); // a exclusão já chegou: regravar o mesmo id voltaria `gone`
+  const back = await A.restoreTx(t);
+  await settle();
+  assert.notEqual(back, id);
+  const { id: _, ...data } = t;
+  assert.deepEqual(srv.live('transaction'), [{ id: back, ...data }]);
+  assert.deepEqual(plain(app.transactions), srv.live('transaction'));
+  assert.deepEqual(plain(app.rejected), []);
+});

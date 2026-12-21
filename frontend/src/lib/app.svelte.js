@@ -256,8 +256,10 @@ export async function saveTx(id, fields) {
   const d = txDoc({ ...(old ? doc(old) : {}), ...fields });
   checkTx(d.amount_cents, d.date);
   if (old?.recurrence_id) checkFreeDate(old, d.date, app.transactions.filter((t) => t.recurrence_id === old.recurrence_id));
-  await sync.save('transaction', id ?? uuidv7(), d);
+  const tid = id ?? uuidv7();
+  await sync.save('transaction', tid, d);
   await reload();
+  return tid;
 }
 
 export async function setPaid(t, paid) {
@@ -574,6 +576,10 @@ export async function deleteTx(tx) {
   await sync.remove('transaction', tx.id);
   await reload();
 }
+
+// "Desfazer" de uma exclusão (issue #44): volta com id NOVO e o mesmo conteúdo. O mesmo id não serve: o servidor não
+// revive um excluído (exclusão vence edição, `gone`) e a cópia ficaria só neste aparelho.
+export const restoreTx = ({ id, ...d }) => saveTx(null, d);
 
 // ---------- sincronização ----------
 
