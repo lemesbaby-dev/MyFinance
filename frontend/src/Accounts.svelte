@@ -97,7 +97,7 @@
       {/each}
     </ul>
   {:else}
-    <EmptyState icon="bank" title="Nenhuma conta ainda" text="Crie a conta onde seu dinheiro está." />
+    <EmptyState art="safe" title="Nenhuma conta ainda" text="Crie a conta onde seu dinheiro está." />
   {/if}
   <div class="acts">
     {#if archivedCount}<Button variant="ghost" size="sm" onclick={() => (showArchived = !showArchived)}>{showArchived ? 'Ocultar' : 'Mostrar'} arquivadas ({archivedCount})</Button>{/if}

@@ -214,9 +214,9 @@
     {#if found}
       <EmptyState title="Nada encontrado" text="Nenhum lançamento deste mês bate com a busca e os filtros." actionLabel="Limpar filtros" onaction={clearFind} />
     {:else if filter === 'all' && hasAccounts}
-      <EmptyState title="Nada por aqui ainda" text="Quando você lançar algo neste mês, aparece aqui." actionLabel="Novo lançamento" onaction={() => (form = {})} />
+      <EmptyState art="leaf" title="Nada por aqui ainda" text="Quando você lançar algo neste mês, aparece aqui." actionLabel="Novo lançamento" onaction={() => (form = {})} />
     {:else}
-      <EmptyState title={hasAccounts ? 'Nada neste filtro' : 'Nenhuma conta ainda'} text={hasAccounts ? 'Use “Lançar” para registrar.' : 'Crie uma conta na aba Contas para começar.'} />
+      <EmptyState art={hasAccounts ? '' : 'safe'} title={hasAccounts ? 'Nada neste filtro' : 'Nenhuma conta ainda'} text={hasAccounts ? 'Use “Lançar” para registrar.' : 'Crie uma conta na aba Contas para começar.'} />
     {/if}
   {:else}
     {#each days as d (d.date)}
