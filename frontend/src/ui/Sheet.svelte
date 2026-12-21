@@ -63,11 +63,13 @@
 </div>
 
 <style>
-  .scrim { position: fixed; inset: 0; background: color-mix(in srgb, var(--surface-overlay) calc(100% - var(--p) * 100%), transparent); z-index: var(--z-sheet); display: flex; flex-direction: column; justify-content: flex-end; }
+  .scrim { position: fixed; inset: 0; background: var(--surface-overlay); z-index: var(--z-sheet); display: flex; flex-direction: column; justify-content: flex-end; }
   .scrim.center { justify-content: center; padding: var(--space-5); z-index: var(--z-dialog); }
   .panel { width: 100%; max-width: 42rem; margin: 0 auto; max-height: 92dvh; overflow-y: auto; background: var(--surface-raised); color: var(--text-body); display: flex; flex-direction: column; gap: var(--space-3);
     border-radius: var(--sheet-radius) var(--sheet-radius) 0 0; padding: var(--space-2) var(--space-4) calc(var(--space-4) + env(safe-area-inset-bottom)); transition: transform var(--dur-base) var(--ease-out); }
   .panel.dragging { transition: none; }
+  /* Safari < 16.2 / Chrome < 111 sem color-mix: o fundo fica fixo durante o arrasto (sem isso ficaria transparente) */
+  @supports (background: color-mix(in srgb, red 50%, transparent)) { .scrim { background: color-mix(in srgb, var(--surface-overlay) calc(100% - var(--p) * 100%), transparent); } }
   .panel.center { max-width: 26rem; border-radius: var(--radius-4); padding: var(--space-5) var(--space-4) var(--space-4); box-shadow: var(--shadow-lift); }
   .grab { width: 40px; height: 4px; border-radius: var(--radius-1); background: var(--border-strong); margin: var(--space-1) auto 0; }
   h2 { margin: 0; font: var(--fw-display) var(--fs-4)/var(--lh-tight) var(--font-display); color: var(--text-strong); }
