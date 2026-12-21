@@ -72,3 +72,22 @@ export function haptic(pattern) {
   if (typeof navigator === 'undefined' || reduced()) return;
   navigator.vibrate?.(pattern);
 }
+
+// Glifo pelo nome da categoria (palavra-chave pt-BR, sem acento). Ordem importa: o primeiro que casa vence ("Contas da casa" = conta).
+const CAT_GLYPHS = [
+  ['cart', /\b(super)?mercado|\bfeira|\bhortifruti|\bsacolao/],
+  ['food', /\brestaurante|\bcomida|\bifood|\balimenta|\blanche|\bpadaria|\bdelivery/],
+  ['car', /\bcarro|\btransporte|\buber|\bcombustivel|\bgasolina|\bonibus|\bestacionamento/],
+  ['heart', /\bsaude|\bfarmacia|\bmedic|\bremedio|\bhospital|\bdentista/],
+  ['book', /\beducacao|\bescola|\bcurso|\bfaculdade|\blivro/],
+  ['bolt', /\bluz\b|\bagua\b|\binternet|\bcontas?\b|\benergia|\btelefone|\bcelular/],
+  ['home', /\bcasa\b|\baluguel|\bmoradia|\bcondominio/],
+  ['ticket', /\blazer|\bcinema|\bviage|\bpasseio|\bstreaming/],
+  ['coin', /\bsalario|\brenda\b|\bpro.?labore/],
+  ['paw', /\bpets?\b|\bcachorro|\bgato|\bveterinari|\bracao/],
+];
+/** Nome da categoria -> glifo de icons.js; sem palavra conhecida = undefined (quem chama cai no glifo por tipo). */
+export function catGlyph(name) {
+  const s = String(name ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return s ? CAT_GLYPHS.find(([, re]) => re.test(s))?.[0] : undefined;
+}

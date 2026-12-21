@@ -6,7 +6,7 @@
 <div class="ui-card {tone}" class:pad>{@render children?.()}</div>
 
 <style>
-  .ui-card { background: var(--card-bg); border-radius: var(--card-radius); border: var(--bw-1) solid var(--border-subtle); min-width: 0; }
+  .ui-card { background: var(--card-bg); border-radius: var(--card-radius); border: var(--bw-1) solid var(--border-subtle); box-shadow: var(--card-shadow), var(--card-inset); min-width: 0; }
   .pad { padding: var(--card-pad); }
   .brand { background: var(--brand-soft); border-color: transparent; }
 </style>

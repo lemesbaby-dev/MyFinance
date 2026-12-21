@@ -14,6 +14,7 @@
   import ConfirmHost from './ui/ConfirmHost.svelte';
   import ToastHost from './ui/ToastHost.svelte';
   import { confirmDialog } from './ui/confirm.js';
+  import { toast } from './ui/toast.js';
   import Header from './ui/Header.svelte';
   import TabBar from './ui/TabBar.svelte';
   import Banner from './ui/Banner.svelte';
@@ -36,6 +37,18 @@
     return () => clearTimeout(t);
   });
   const pend = $derived(slowSync ? app.status.pending : 0);
+  const syncDot = $derived(!app.status.online || app.status.offline ? 'offline' : app.status.error ? 'error' : app.status.syncing || app.status.pending ? 'syncing' : 'ok');
+  // "Tudo sincronizado": uma vez, quando a fila de quem esteve offline zera já online.
+  let wasOffline = false, lastPending = 0;
+  $effect(() => {
+    const { pending, online, offline } = app.status;
+    if (!online || offline) wasOffline = true;
+    else if (!pending) {
+      if (wasOffline && lastPending) toast('Tudo sincronizado', { tone: 'ok' });
+      wasOffline = false;
+    }
+    lastPending = pending;
+  });
   let Design = $state(null); // /design: só em dev; o import dinâmico some do build de produção (DEV vira false)
   if (import.meta.env.DEV && location.hash === '#/design') import('./Design.svelte').then((m) => (Design = m.default));
 
@@ -152,7 +165,7 @@
           {#if app.status.rejected}{#if !app.status.online || app.status.offline || app.status.error || pend} · {/if}<strong>{notice}</strong>{#if !app.status.conflicts} (veja em Mais){/if}{/if}
         </Banner>
       {/if}
-      <Header title={TABS.find(([k]) => k === tab)[1]} />
+      <Header title={TABS.find(([k]) => k === tab)[1]} sync={syncDot} />
       {#if waitingData}
         <Skeleton kind="row" count={2} />
         <p class="muted wait">Buscando seus dados… <Button variant="ghost" size="sm" onclick={startFresh}>Começar do zero</Button></p>

@@ -25,7 +25,7 @@
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
   import { toast } from './ui/toast.js';
-  import { rowState, groupByDate, catOf, catMap, reduced, haptic } from './ui/logic.js';
+  import { rowState, groupByDate, catOf, catMap, catGlyph, reduced, haptic } from './ui/logic.js';
 
   const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
   const FILTERS = [['all', 'Todos'], ['pending', 'Pendentes'], ['paid', 'Efetivados']];
@@ -139,7 +139,7 @@
     kind={t.kind}
     state={rowState({ paid: t.status === 'paid', date: t.date, today })}
     cat={t.category_id ? catOf(t.category_id, catColor) : 0}
-    glyph={GLYPH[t.kind]}
+    glyph={(t.kind !== 'transfer' && catGlyph(catName(t.category_id))) || GLYPH[t.kind]}
     tag={t.is_adjustment ? 'Ajuste' : ''}
     actionLabel={DO_LABEL[t.kind]}
     onaction={() => toggle(t)}

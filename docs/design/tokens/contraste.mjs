@@ -91,6 +91,7 @@ for (const [theme, v] of Object.entries(THEMES)) {
   for (const bg of ['--surface-page', '--surface-raised', '--surface-sunken'])
     for (const fg of ['--text-strong', '--text-body', '--text-muted']) check(theme, v, fg, bg, 4.5, 'texto');
   check(theme, v, '--on-brand', '--brand', 4.5, 'texto');
+  for (const fg of ['--text-strong', '--text-muted', '--color-income', '--color-expense', '--color-forecast']) check(theme, v, fg, '--hero-from', 4.5, 'texto'); // hero: topo do gradiente (o fim é --surface-raised)
   check(theme, v, '--brand', '--surface-page', 4.5, 'texto');            // marca como texto/ícone ativo
   check(theme, v, '--tabbar-active-fg', '--tabbar-active-bg', 4.5, 'texto');
   check(theme, v, '--btn-quiet-fg', '--btn-quiet-bg', 4.5, 'texto');
