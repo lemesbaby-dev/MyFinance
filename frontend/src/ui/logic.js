@@ -1,4 +1,7 @@
 // Lógica pura dos compostos (testada em ui.test.js): sem DOM, sem Svelte.
+/** Movimento reduzido pedido pelo sistema. Transições/Tween em JS ignoram os tokens de CSS: use `reduced() ? 0 : ms`. Sem matchMedia (node) = false. */
+export const reduced = () => !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
 export const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 
 /** Percentual de `value` sobre `max`, 0..100, 1 casa. Barras de categoria (largura) e participação (rótulo). */
@@ -66,6 +69,6 @@ export function catOf(id, map) {
 
 /** Vibração curta de confirmação. Nada sem suporte (iOS, desktop, node) nem com movimento reduzido. */
 export function haptic(pattern) {
-  if (typeof navigator === 'undefined' || globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  if (typeof navigator === 'undefined' || reduced()) return;
   navigator.vibrate?.(pattern);
 }

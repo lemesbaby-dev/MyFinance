@@ -6,14 +6,14 @@
   import Menu from './Menu.svelte';
   import { scale } from 'svelte/transition';
   import { backOut } from 'svelte/easing';
-  import { STATE_META } from './logic.js';
+  import { STATE_META, reduced } from './logic.js';
   // Linha de lançamento: UMA ação principal (actionLabel: "Efetivar"/"Recebi", só se não efetivado) + menu secundário ⋯.
   // state: pending | overdue | paid (ver rowState em logic.js) — sempre ícone + rótulo, nunca só cor.
   // cat: 1..10 (cor + glifo); sem cat = tile neutro. meta: texto curto (conta, recorrência...).
   let { title, meta = '', cents, kind = 'expense', state = 'pending', cat = 0, glyph = 'tag', actionLabel = '', tag = '', onaction, menu = [], menuLabel = '' } = $props();
   const s = $derived(STATE_META[state] ?? STATE_META.pending);
   // o selo "salta" uma vez quando o estado muda (não ao montar: transição local); sem salto com movimento reduzido
-  const pop = { start: 0.6, easing: backOut, duration: globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 240 };
+  const pop = { start: 0.6, easing: backOut, duration: reduced() ? 0 : 240 };
 </script>
 
 <div class="ui-row {state}" role="listitem">

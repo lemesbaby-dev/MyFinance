@@ -9,5 +9,5 @@
 
 <style>
   .tr { height: var(--space-2); background: var(--field-bg); border-radius: var(--radius-1); overflow: hidden; }
-  i { display: block; height: 100%; background: var(--c, var(--brand)); border-radius: var(--radius-1); }
+  i { display: block; height: 100%; background: var(--c, var(--brand)); border-radius: var(--radius-1); transition: width var(--dur-slow) var(--ease-out); }
 </style>
