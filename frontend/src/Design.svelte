@@ -44,7 +44,8 @@
   // declarações das regras do tokens.css (lidas do CSSOM) para o wrapper de cada painel.
   function themed(node, { theme, cvd }) {
     const apply = (theme, cvd) => {
-      const sels = [':root', theme === 'dark' && ':root[data-theme="dark"]', cvd && ':root[data-cvd="on"]', cvd && theme === 'dark' && ':root[data-cvd="on"][data-theme="dark"]'];
+      const acc = document.documentElement.dataset.accent;
+      const sels = [':root', acc && `:root[data-accent="${acc}"]`, theme === 'dark' && ':root[data-theme="dark"]', cvd && ':root[data-cvd="on"]', cvd && theme === 'dark' && ':root[data-cvd="on"][data-theme="dark"]'];
       node.removeAttribute('style');
       for (const sel of sels.filter(Boolean)) for (const sh of document.styleSheets) {
         let rules; try { rules = sh.cssRules; } catch { continue; }
@@ -204,7 +205,7 @@
 
         <h3>EmptyState, ErrorState, Skeleton</h3>
         <div class="stack">
-          <EmptyState title="Nada por aqui ainda" text="Quando você lançar algo neste mês, aparece aqui." actionLabel="Novo lançamento" />
+          <EmptyState art="leaf" title="Nada por aqui ainda" text="Quando você lançar algo neste mês, aparece aqui." actionLabel="Novo lançamento" />
           <ErrorState text="Confira a conexão e tente de novo." onretry={() => (last = 'retry')} />
           <Skeleton count={2} />
         </div>

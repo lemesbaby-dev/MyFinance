@@ -15,7 +15,13 @@
   --brown-400:#9A8573; --brown-500:#7A6757; --brown-600:#5E4D40; --brown-800:#3A2D24; --brown-900:#2A1F18;
   --night-900:#17110D; --night-850:#1E1713; --night-800:#271E18; --night-700:#34291F; --night-600:#43362B; --night-300:#A99886; --night-100:#EFE3D6;
   /* marca damasco */
-  --apricot-50:#FFEEDF; --apricot-200:#FFC99B; --apricot-400:#F5893F; --apricot-600:#BF4E14; --apricot-700:#9E3F0D;
+  --apricot-50:#FFEEDF; --apricot-200:#FFC99B; --apricot-400:#F5893F; --apricot-600:#BF4E14; --apricot-700:#9E3F0D; --apricot-900:#3A2415;
+  /* destaques opcionais (Mais › Aparência) */
+  --sage-50:#EEF0E4; --sage-400:#C2C98F; --sage-600:#626B45; --sage-700:#4F5736; --sage-900:#272A1B;
+  --iris-50:#F1EEFC; --iris-400:#B9A8FF; --iris-600:#5B45B8; --iris-700:#4A3799; --iris-900:#28213F;
+  --raspberry-50:#FDEDF0; --raspberry-400:#FF8A80; --raspberry-600:#C0284F; --raspberry-700:#9C1D3F; --raspberry-900:#3D1A1E;
+  /* a marca usa só --accent-*: padrão damasco; <html data-accent> troca (blocos DESTAQUE) */
+  --accent-50:var(--apricot-50); --accent-400:var(--apricot-400); --accent-600:var(--apricot-600); --accent-700:var(--apricot-700); --accent-900:var(--apricot-900);
   /* semântica financeira (sem vermelho puro) */
   --green-50:#E3F5EA; --green-600:#1B7A4B; --green-300:#6FD6A0;
   --plum-50:#F9E6F0; --plum-600:#9A3A66; --plum-300:#F0A3C6;
@@ -57,6 +63,13 @@
   --tap:44px;
 }
 
+/* ---------- DESTAQUE · <html data-accent="salvia|indigo|framboesa"> · combina com tema e daltonismo ----------
+   Troca só os primitivos --accent-* (claro usa 50/600/700, escuro 400/900). Cada opção passa no contraste.mjs
+   (AA em claro/escuro/cvd) e fica longe de receita/despesa (ΔE2000). */
+:root[data-accent="salvia"] { --accent-50:var(--sage-50); --accent-400:var(--sage-400); --accent-600:var(--sage-600); --accent-700:var(--sage-700); --accent-900:var(--sage-900); }
+:root[data-accent="indigo"] { --accent-50:var(--iris-50); --accent-400:var(--iris-400); --accent-600:var(--iris-600); --accent-700:var(--iris-700); --accent-900:var(--iris-900); }
+:root[data-accent="framboesa"] { --accent-50:var(--raspberry-50); --accent-400:var(--raspberry-400); --accent-600:var(--raspberry-600); --accent-700:var(--raspberry-700); --accent-900:var(--raspberry-900); }
+
 /* ---------- CAMADA 2 · SEMÂNTICOS · claro (padrão) ---------- */
 :root {
   color-scheme: light;
@@ -69,9 +82,9 @@
   --text-strong:var(--brown-900);
   --text-body:var(--brown-800);
   --text-muted:var(--brown-500);
-  --brand:var(--apricot-600);
-  --brand-soft:var(--apricot-50);
-  --brand-strong:var(--apricot-700);
+  --brand:var(--accent-600);
+  --brand-soft:var(--accent-50);
+  --brand-strong:var(--accent-700);
   --on-brand:#FFFFFF;
   --focus-ring:var(--indigo-600);
 
@@ -105,9 +118,9 @@
     --text-strong:#FFF5EA;
     --text-body:var(--night-100);
     --text-muted:var(--night-300);
-    --brand:var(--apricot-400);
-    --brand-soft:#3A2415;
-    --brand-strong:var(--apricot-400);
+    --brand:var(--accent-400);
+    --brand-soft:var(--accent-900);
+    --brand-strong:var(--accent-400);
     --cat-1:#0072B2; --cat-2:#E69F00; --cat-3:#009E73; --cat-4:#CC79A7; --cat-5:#56B4E9;
     --cat-6:#D55E00; --cat-7:#F0E442; --cat-8:#8558A2; --cat-9:#8C6D31; --cat-10:#606C76;
     --cat-1-ink:var(--cat-ink-light); --cat-2-ink:var(--cat-ink-dark); --cat-3-ink:var(--cat-ink-dark); --cat-4-ink:var(--cat-ink-dark); --cat-5-ink:var(--cat-ink-dark); --cat-6-ink:var(--cat-ink-dark); --cat-7-ink:var(--cat-ink-dark); --cat-8-ink:var(--cat-ink-light); --cat-9-ink:var(--cat-ink-light); --cat-10-ink:var(--cat-ink-light);
@@ -136,9 +149,9 @@
   --text-strong:#FFF5EA;
   --text-body:var(--night-100);
   --text-muted:var(--night-300);
-  --brand:var(--apricot-400);
-  --brand-soft:#3A2415;
-  --brand-strong:var(--apricot-400);
+  --brand:var(--accent-400);
+  --brand-soft:var(--accent-900);
+  --brand-strong:var(--accent-400);
   --cat-1:#0072B2; --cat-2:#E69F00; --cat-3:#009E73; --cat-4:#CC79A7; --cat-5:#56B4E9;
   --cat-6:#D55E00; --cat-7:#F0E442; --cat-8:#8558A2; --cat-9:#8C6D31; --cat-10:#606C76;
   --cat-1-ink:var(--cat-ink-light); --cat-2-ink:var(--cat-ink-dark); --cat-3-ink:var(--cat-ink-dark); --cat-4-ink:var(--cat-ink-dark); --cat-5-ink:var(--cat-ink-dark); --cat-6-ink:var(--cat-ink-dark); --cat-7-ink:var(--cat-ink-dark); --cat-8-ink:var(--cat-ink-light); --cat-9-ink:var(--cat-ink-light); --cat-10-ink:var(--cat-ink-light);
@@ -224,7 +237,9 @@
   --sheet-radius:var(--radius-4); --sheet-z:var(--z-sheet);
   --field-bg:var(--surface-sunken); --field-radius:var(--radius-2); --field-h:var(--tap);
   --chip-radius:var(--radius-pill);
-  --tabbar-h:calc(var(--tap) + var(--space-3)); --menu-w:208px; --toast-bg:var(--text-strong); --toast-fg:var(--surface-page);
+  --swatch-damasco:var(--apricot-600); --swatch-salvia:var(--sage-600); --swatch-indigo:var(--iris-600); --swatch-framboesa:var(--raspberry-600); /* Mais › Aparência */
+  /* tab bar flutuante: --tabbar-h é o espaço que ela ocupa acima da área segura (pílula + folga até a borda); FAB, toast e o fim da página contam com ele */
+  --tabbar-gap:var(--space-3); --tabbar-h:calc(var(--tap) + var(--space-3) + var(--tabbar-gap)); --tabbar-blur:16px; --menu-w:208px; --toast-bg:var(--text-strong); --toast-fg:var(--surface-page);
 }
 
 /* ---------- Movimento reduzido: durações viram ~0 ---------- */

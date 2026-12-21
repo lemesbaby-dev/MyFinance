@@ -6,6 +6,7 @@
   import Switch from './ui/Switch.svelte';
   import Button from './ui/Button.svelte';
   import Banner from './ui/Banner.svelte';
+  import Illustration from './ui/Illustration.svelte';
 
   let name = $state('Conta principal');
   let balance = $state(0); // centavos
@@ -30,6 +31,7 @@
 </script>
 
 <main>
+  <div class="ill"><Illustration name="leaf" /></div>
   <Header title="Vamos começar" />
   <p class="muted">Crie a conta onde seu dinheiro está hoje. O saldo inicial é o ponto de partida do cálculo. Funciona mesmo sem internet.</p>
   <form onsubmit={start}>
@@ -44,6 +46,7 @@
 <style>
   main { max-width: 26rem; margin: 0 auto; padding: var(--space-12) var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
   p { margin: 0; }
+  .ill { display: flex; justify-content: center; }
   form { display: flex; flex-direction: column; gap: var(--space-3); }
   .opt { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font: var(--fw-bold) var(--fs-2) var(--font-text); color: var(--text-strong); }
 </style>

@@ -80,7 +80,11 @@ const CVD = {
 const sim = (rgb, M) => { const l = rgb.map(lin); return M.map((row) => Math.min(255, Math.max(0, unlin(row[0] * l[0] + row[1] * l[1] + row[2] * l[2])))); };
 
 // ---- pares ----
-const THEMES = { 'claro': light, 'escuro': dark, 'claro+cvd': lightCvd, 'escuro+cvd': darkCvd };
+const BASE = { 'claro': light, 'escuro': dark, 'claro+cvd': lightCvd, 'escuro+cvd': darkCvd };
+// destaque (data-accent): cada opção repete todos os pares nos 4 temas
+const accents = [...css.matchAll(/^:root\[data-accent="([\w-]+)"\]\s*\{([^{}]*)\}/gm)].map((m) => [m[1], decls(m[2])]);
+const THEMES = { ...BASE };
+for (const [a, d] of accents) for (const [t, v] of Object.entries(BASE)) THEMES[`${t}+${a}`] = { ...v, ...d };
 const C = (vars, name) => hex(resolve(vars, vars[name]));
 const rows = [];
 function check(theme, vars, fgName, bgName, min, kind) {
@@ -131,10 +135,22 @@ DALTONISMO · ${title} · ΔE mín=${min.toFixed(1)} · pares <${LIMIT}: ${n}`);
   out.forEach((l) => console.log(l));
   return { n, min };
 }
+// ---- destaque x receita/despesa: a marca não pode se passar por valor (ΔE2000, visão normal; o modo cvd já troca receita/despesa) ----
+console.log('\nDESTAQUE x receita/despesa (ΔE2000 mín ' + LIMIT + ')');
+for (const [theme, v] of Object.entries(THEMES)) {
+  const modes = [null];
+  let min = 99, worst = '';
+  for (const s of ['--color-income', '--color-expense']) for (const M of modes) {
+    const d = de2000(lab(M ? sim(C(v, '--brand'), M) : C(v, '--brand')), lab(M ? sim(C(v, s), M) : C(v, s)));
+    if (d < min) { min = d; worst = s; }
+  }
+  const ok = min >= LIMIT; if (!ok) fail++;
+  console.log(`  ${theme.padEnd(22)} ΔE=${min.toFixed(1).padStart(5)}  ${ok ? 'PASS' : 'FAIL'}  (${worst})`);
+}
 const cats = Array.from({ length: 10 }, (_, i) => `--cat-${i + 1}`);
 const fin = ['income', 'expense', 'transfer', 'forecast', 'overdue', 'pending'].map((s) => `--color-${s}`);
 const sum = [];
-for (const [theme, v] of Object.entries(THEMES)) {
+for (const [theme, v] of Object.entries(BASE)) {
   const c = cvdReport(`categorias, ${theme}`, cats, v), f = cvdReport(`financeiro, ${theme}`, fin, v);
   sum.push(`${theme}: cat ${c.n} (mín ${c.min.toFixed(1)}), fin ${f.n} (mín ${f.min.toFixed(1)})`);
   if (theme.endsWith('+cvd') && c.min < LIMIT) { fail++; console.log('FAIL  categorias no modo cvd com ΔE<10'); }

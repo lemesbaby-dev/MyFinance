@@ -54,8 +54,8 @@ test('sw: navegação com HTML do app entra no cache; portal cativo e não-HTML 
   assert.match(await sw.cache.get('/').clone().text(), /assets\/index-1/, 'JSON citando /assets/ também não entra');
 });
 
-test('sw: cache v5', () => {
-  assert.match(readFileSync(new URL('../../public/sw.js', import.meta.url), 'utf8'), /financas-shell-v5/);
+test('sw: cache v6', () => {
+  assert.match(readFileSync(new URL('../../public/sw.js', import.meta.url), 'utf8'), /financas-shell-v6/);
 });
 
 test('manifest: todo ícone existe em public/ e está no pré-cache do sw', () => {

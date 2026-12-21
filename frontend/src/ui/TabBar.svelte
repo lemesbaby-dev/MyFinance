@@ -13,12 +13,19 @@
 </nav>
 
 <style>
-  .ui-tabs { display: flex; background: var(--tabbar-bg); border-top: var(--bw-1) solid var(--border-subtle); padding: var(--space-1) var(--space-2) calc(var(--space-1) + env(safe-area-inset-bottom)); min-height: var(--tabbar-h); }
+  /* pílula flutuante (a posição e a área segura ficam com quem a monta: App). Vidro só onde há suporte e sem pedido de menos transparência */
+  .ui-tabs { display: flex; background: var(--tabbar-bg); border: var(--bw-1) solid var(--border-subtle); border-radius: var(--radius-pill); box-shadow: var(--shadow-soft); padding: var(--space-1) var(--space-2); min-height: calc(var(--tabbar-h) - var(--tabbar-gap)); }
+  @supports ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) and (background: color-mix(in srgb, currentColor 50%, transparent)) {
+    .ui-tabs { background: color-mix(in srgb, var(--tabbar-bg) 82%, transparent); -webkit-backdrop-filter: blur(var(--tabbar-blur)) saturate(1.2); backdrop-filter: blur(var(--tabbar-blur)) saturate(1.2); }
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .ui-tabs { background: var(--tabbar-bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  }
   button { flex: 1; min-height: var(--tap); border: 0; background: transparent; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-1); font: var(--fw-bold) var(--fs-1)/var(--lh-tight) var(--font-text); color: var(--text-muted); transition: transform var(--dur-fast) var(--ease-out); }
   button:active { transform: scale(.97); }
   .pill { position: relative; display: grid; place-items: center; width: var(--space-12); height: var(--space-8); border-radius: var(--radius-2); }
   .dot { position: absolute; top: var(--space-1); right: var(--space-2); width: var(--space-2); height: var(--space-2); border-radius: var(--radius-pill); background: var(--color-expense); }
   .on { color: var(--tabbar-active-fg); }
   .on .pill { background: var(--tabbar-active-bg); }
-  button:focus-visible { outline: var(--bw-2) solid var(--focus-ring); outline-offset: calc(var(--bw-2) * -1); border-radius: var(--radius-2); }
+  button:focus-visible { outline: var(--bw-2) solid var(--focus-ring); outline-offset: calc(var(--bw-2) * -1); border-radius: var(--radius-pill); }
 </style>

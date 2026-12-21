@@ -83,6 +83,7 @@ Medido em `npm run build` (gzip). JS inicial ≤ **62 KB** (hoje **61,5**). O te
 
 ## 10. Identidade do app
 Ícone: dois discos ligados por um ponto ("hoje" cheio → "previsto" vazado), creme sobre damasco (`--apricot-600`). Fonte: `frontend/public/icon.svg` (também é o favicon). PNGs (192, 512, maskable 512, apple-touch 180) gerados por `node frontend/scripts/gen-icons.mjs` (usa o Edge/Chrome headless instalado) e commitados. Manifest com `theme_color` damasco e `background_color` creme (a abertura do Android usa ícone + essa cor); `<meta theme-color>` claro/escuro no `index.html`. O service worker pré-cacheia todos os ícones (teste em `sw.test.js`); mudou ícone ou lógica do SW: suba `CACHE` em `public/sw.js`.
+Cor de destaque (Mais › Aparência): `<html data-accent="salvia|indigo|framboesa">` troca só os primitivos `--accent-*` (damasco é o padrão, sem atributo); aplicada cedo pelo `theme-init.js`. Opção nova: família de primitivos + bloco DESTAQUE no `tokens.css`; o `contraste.mjs` repete todos os pares em cada opção × claro/escuro/cvd e exige ΔE2000 ≥ 10 entre a marca e receita/despesa. Estados vazios podem usar `art` (leaf | safe | calendar) no `EmptyState` (`ui/Illustration.svelte`).
 
 ## 11. Visualização de dados
 - **Cor de categoria**: `--cat-1..10` (base Okabe-Ito). A categoria ganha o índice estável de `catOf(id)`; o campo `color` do modelo não é usado. Sempre cor **+ glifo** (`CategoryDot`): a cor nunca é o único canal.

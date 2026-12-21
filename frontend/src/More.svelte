@@ -4,7 +4,7 @@
   import { api } from './lib/api.js';
   import { toCSV } from './lib/csv.js';
   import { diffs } from './lib/conflict.js';
-  import { getTheme, getCvd, setTheme, setCvd } from './lib/theme.js';
+  import { getTheme, getCvd, getAccent, setTheme, setCvd, setAccent } from './lib/theme.js';
   import Card from './ui/Card.svelte';
   import Segmented from './ui/Segmented.svelte';
   import Switch from './ui/Switch.svelte';
@@ -20,6 +20,8 @@
   let theme = $state(getTheme());
   let cvd = $state(getCvd());
   const THEMES = [['system', 'Sistema'], ['light', 'Claro'], ['dark', 'Escuro']];
+  let accent = $state(getAccent());
+  const ACCENTS = [['damasco', 'Damasco'], ['salvia', 'Sálvia'], ['indigo', 'Índigo'], ['framboesa', 'Framboesa']];
   let busy = $state(false);
   let canPrompt = $state(!!window.__installPrompt);
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
@@ -100,6 +102,12 @@
   <Card>
     <div class="stack">
       <Segmented label="Tema" options={THEMES} bind:value={theme} onchange={setTheme} />
+      <fieldset class="accents">
+        <legend>Cor de destaque</legend>
+        {#each ACCENTS as [k, t] (k)}
+          <label><input type="radio" name="accent" value={k} checked={accent === k} onchange={() => setAccent((accent = k))} /><span class="sw {k}"></span>{t}</label>
+        {/each}
+      </fieldset>
       <div class="opt">
         <div class="grow"><strong id="cvd-l">Cores para daltonismo</strong><span class="muted small">Usa uma paleta separável por luminância e matiz azul-laranja</span></div>
         <Switch bind:checked={cvd} labelledby="cvd-l" onchange={setCvd} />
@@ -213,6 +221,15 @@
   .sec { display: flex; flex-direction: column; gap: var(--space-3); }
   .sec p { margin: 0; }
   .stack { display: flex; flex-direction: column; gap: var(--space-4); }
+  .accents { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--space-2); margin: 0; padding: 0; border: 0; }
+  legend { padding: 0; margin-bottom: var(--space-2); font: var(--fw-bold) var(--fs-2) var(--font-text); color: var(--text-strong); }
+  .accents label { display: grid; justify-items: center; gap: var(--space-1); min-height: var(--tap); font: var(--fw-bold) var(--fs-1)/var(--lh-tight) var(--font-text); color: var(--text-muted); cursor: pointer; }
+  .accents input { position: absolute; opacity: 0; pointer-events: none; }
+  .sw { width: var(--space-8); height: var(--space-8); border-radius: var(--radius-pill); border: var(--bw-2) solid var(--surface-raised); box-shadow: 0 0 0 var(--bw-1) var(--border-strong); }
+  .damasco { background: var(--swatch-damasco); } .salvia { background: var(--swatch-salvia); } .indigo { background: var(--swatch-indigo); } .framboesa { background: var(--swatch-framboesa); }
+  input:checked + .sw { box-shadow: 0 0 0 var(--bw-2) var(--text-strong); }
+  input:focus-visible + .sw { outline: var(--bw-2) solid var(--focus-ring); outline-offset: var(--bw-2); }
+  .accents label:has(input:checked) { color: var(--text-strong); }
   .opt { display: flex; align-items: center; gap: var(--space-3); }
   .grow { flex: 1; display: grid; gap: var(--space-1); min-width: 0; }
   ul { list-style: none; margin: 0; padding: 0; }
