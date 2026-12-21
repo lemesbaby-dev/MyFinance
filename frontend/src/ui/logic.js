@@ -91,3 +91,19 @@ export function catGlyph(name) {
   const s = String(name ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   return s ? CAT_GLYPHS.find(([, re]) => re.test(s))?.[0] : undefined;
 }
+
+/** Deslizar linha: px de folga antes de travar a direção, fração da largura que confirma e velocidade (px/ms) de "peteleco". */
+export const SWIPE = { slop: 10, ratio: 0.4, flick: 0.5 };
+/**
+ * Decide o gesto pelo deslocamento (dx, dy), velocidade horizontal (vx, px/ms) e largura da linha.
+ * 'pending' = ainda dentro da folga; 'scroll' = vertical domina (larga o gesto, a página rola);
+ * 'right'/'left' = passou do limiar (ou peteleco no mesmo sentido); 'none' = horizontal, aquém do limiar (volta).
+ */
+export function swipeIntent(dx, dy, vx, width) {
+  const ax = Math.abs(dx), ay = Math.abs(dy);
+  if (Math.max(ax, ay) < SWIPE.slop) return 'pending';
+  if (ay >= ax) return 'scroll';
+  const far = ax >= width * SWIPE.ratio;
+  const flick = ax >= SWIPE.slop * 3 && Math.abs(vx) >= SWIPE.flick && Math.sign(vx) === Math.sign(dx);
+  return far || flick ? (dx > 0 ? 'right' : 'left') : 'none';
+}

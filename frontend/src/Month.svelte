@@ -160,6 +160,7 @@
     tag={t.is_adjustment ? 'Ajuste' : ''}
     actionLabel={DO_LABEL[t.kind]}
     onaction={() => toggle(t)}
+    ondelete={() => removeOne(t)}
     menu={menuOf(t)}
     menuLabel="Mais ações: {t.description}" />
 {/snippet}

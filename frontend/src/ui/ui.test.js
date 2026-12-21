@@ -196,3 +196,18 @@ test('catGlyph: palavra-chave sem acento/caixa; sem match = undefined; todo glif
   for (const n of ['', null, undefined, 'Outros', 'Luzia', 'Aguardando', 'Peteca']) assert.equal(catGlyph(n), undefined, String(n));
   for (const n of Object.keys(cases)) assert.ok(ICONS[catGlyph(n)], n);
 });
+
+import { swipeIntent } from './logic.js';
+test('swipeIntent: folga, rolagem vertical vence, limiar de 40% e peteleco', () => {
+  assert.equal(swipeIntent(0, 0, 0, 300), 'pending');
+  assert.equal(swipeIntent(6, -8, 0, 300), 'pending');
+  assert.equal(swipeIntent(8, 14, 0, 300), 'scroll');
+  assert.equal(swipeIntent(12, 12, 0, 300), 'scroll');
+  assert.equal(swipeIntent(60, 5, 0.1, 300), 'none');
+  assert.equal(swipeIntent(120, 5, 0, 300), 'right');
+  assert.equal(swipeIntent(-120, 5, 0, 300), 'left');
+  assert.equal(swipeIntent(40, 2, 0.8, 300), 'right');
+  assert.equal(swipeIntent(-40, 2, -0.8, 300), 'left');
+  assert.equal(swipeIntent(40, 2, -0.8, 300), 'none');
+  assert.equal(swipeIntent(20, 2, 2, 300), 'none');
+});
