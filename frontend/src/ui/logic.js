@@ -2,6 +2,11 @@
 /** Movimento reduzido pedido pelo sistema. Transições/Tween em JS ignoram os tokens de CSS: use `reduced() ? 0 : ms`. Sem matchMedia (node) = false. */
 export const reduced = () => !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
+/** Sheet puxado para baixo `dy` px a `v` px/ms, painel de `h` px: fecha passando de 30% da altura ou num peteleco (≥ 80px a ≥ 0,5px/ms). */
+export const sheetCloses = (dy, v, h) => dy > h * 0.3 || (dy >= 80 && v >= 0.5);
+/** Deslocamento do painel para um arrasto de `d` px: segue o dedo para baixo; para cima só cede um pouco (resistência). */
+export const sheetOffset = (d) => (d < 0 ? Math.max(d / 4, -16) : d);
+
 export const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 
 /** Percentual de `value` sobre `max`, 0..100, 1 casa. Barras de categoria (largura) e participação (rótulo). */
