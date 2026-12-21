@@ -1,5 +1,6 @@
 <script>
   import { tick } from 'svelte';
+  import { fly } from 'svelte/transition';
   import { app, setPaid, deleteTx, deleteRecurring } from './lib/app.svelte.js';
   import { balances, filterTxs, monthView, monthEnd, monthOf, shiftMonth, todayISO } from './lib/finance.js';
   import { shortDate } from './lib/format.js';
@@ -24,7 +25,7 @@
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
   import { confirmDialog } from './ui/confirm.js';
-  import { rowState, groupByDate, catOf, catMap } from './ui/logic.js';
+  import { rowState, groupByDate, catOf, catMap, reduced } from './ui/logic.js';
 
   const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
   const FILTERS = [['all', 'Todos'], ['pending', 'Pendentes'], ['paid', 'Efetivados']];
@@ -35,6 +36,7 @@
   const saved = (() => { try { return localStorage.getItem('financas.filter'); } catch { return null; } })();
   let today = $state(todayISO()); // renova ao voltar para o app (virou o dia)
   let month = $state(monthOf(todayISO()));
+  let dir = $state(1);
   let filter = $state(FILTERS.some(([k]) => k === saved) ? saved : 'all');
   let form = $state(null); // { tx } | { repeating } | {}
   let sub = $state('tx'); // subaba: tx (Lançamentos) | rec (Repetições)
@@ -144,7 +146,7 @@
 {:else}
 <BalanceHero now={nowBal.current_cents} forecast={bal.projected_cents} {done} {todo} forecastLabel="Previsto até {shortDate(until)}" />
 
-<MonthNav {label} onprev={() => (month = shiftMonth(month, -1))} onnext={() => (month = shiftMonth(month, 1))} />
+<MonthNav {label} {dir} onprev={() => ((dir = -1), (month = shiftMonth(month, -1)))} onnext={() => ((dir = 1), (month = shiftMonth(month, 1)))} />
 
 <div class="bar" bind:this={bar}>
   <Segmented label="Mostrar" options={FILTERS} bind:value={filter} onchange={setFilter} />
@@ -157,6 +159,8 @@
   </div>
 {/if}
 
+{#key month}
+<div class="mv" in:fly={{ x: dir * 24, duration: reduced() ? 0 : 200 }}>
 <Card>
   <p class="cap">{TOTAL_LABEL[filter]}</p>
   <div class="tot">
@@ -199,6 +203,8 @@
     <Card><CategoryBar items={spending} /></Card>
   {/if}
 </section>
+</div>
+{/key}
 {/if}
 
 {#if hasAccounts}<div class="fab"><Button onclick={() => (form = { repeating: sub === 'rec' })}><Icon name="plus" />{sub === 'rec' ? 'Nova repetição' : 'Lançar'}</Button></div>{/if}
@@ -233,5 +239,6 @@
   .found b { color: var(--text-strong); }
   .acts { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); }
   .list { display: flex; flex-direction: column; gap: var(--space-2); }
+  .mv { display: flex; flex-direction: column; gap: var(--space-4); }
   .fab { position: fixed; right: var(--space-4); bottom: calc(var(--tabbar-h) + var(--space-3) + env(safe-area-inset-bottom)); z-index: var(--z-sticky); box-shadow: var(--shadow-lift); border-radius: var(--radius-pill); }
 </style>

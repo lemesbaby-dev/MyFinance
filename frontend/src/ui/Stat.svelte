@@ -6,7 +6,7 @@
 
 <div class="ui-stat">
   <span class="l">{label}</span>
-  {#if children}{@render children()}{:else}<Money {cents} {kind} {size} />{/if}
+  {#if children}{@render children()}{:else}<Money {cents} {kind} {size} animate />{/if}
 </div>
 
 <style>
