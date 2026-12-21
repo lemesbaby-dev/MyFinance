@@ -5,6 +5,7 @@ import { money, parseMoney } from './format.js';
 import {
   addMonths, addDays, occurrences, splitInstallments, balances, monthView, materialize, horizon, shiftMonth, monthEnd,
   validateRule, parseISO, txDoc, isValidISO, validCents, adjustment, filterTxs, rhythm, recurrenceView, nextOccurrence, restartDate,
+  recentDescriptions, lastByDescription, lastChoice,
 } from './finance.js';
 
 const nbsp = (s) => s.replace(/ /g, ' ');
@@ -424,4 +425,37 @@ test('restartDate: próxima data do ritmo depois de hoje e da data final (padrã
   assert.equal(restartDate(r({ end_date: '2026-12-20' }), '2026-11-27'), '2027-01-05', 'data final ainda por vir: só depois dela');
   assert.equal(restartDate(r({ end_date: '2026-12-05' }), '2026-12-05'), '2027-01-05', 'termina hoje: hoje já é dela');
   assert.equal(restartDate(r({ frequency: 'daily', end_date: '2026-12-05' }), '2026-12-05'), '2026-12-06');
+});
+
+test('recentDescriptions: distintas, mais recentes primeiro, com teto', () => {
+  const txs = [
+    { description: 'Aluguel', date: '2026-01-05' },
+    { description: 'Mercado ', date: '2026-03-01' },
+    { description: 'mercado', date: '2026-02-01' },
+    { description: '', date: '2026-04-01' },
+    { description: 'Luz', date: '2026-02-10' },
+  ];
+  assert.deepEqual(recentDescriptions(txs), ['Mercado', 'Luz', 'Aluguel']);
+  assert.deepEqual(recentDescriptions(txs, 2), ['Mercado', 'Luz']);
+});
+
+test('lastByDescription: mesmo tipo, descrição exata, a mais recente', () => {
+  const txs = [
+    { id: 'a', kind: 'expense', description: 'Mercado', date: '2026-01-01', category_id: 'c1' },
+    { id: 'b', kind: 'expense', description: 'mercado ', date: '2026-02-01', category_id: 'c2' },
+    { id: 'c', kind: 'income', description: 'Mercado', date: '2026-03-01' },
+  ];
+  assert.equal(lastByDescription(txs, ' MERCADO', 'expense').id, 'b');
+  assert.equal(lastByDescription(txs, 'Mercado', 'income').id, 'c');
+  assert.equal(lastByDescription(txs, 'Merc', 'expense'), null);
+  assert.equal(lastByDescription(txs, '  ', 'expense'), null);
+});
+
+test('lastChoice: valida tipo e conta (sumida/arquivada cai na primeira ativa)', () => {
+  const accs = [{ id: 'x', archived: true }, { id: 'y' }, { id: 'z' }];
+  assert.deepEqual(lastChoice('{"kind":"income","accountId":"z"}', accs), { kind: 'income', accountId: 'z' });
+  assert.deepEqual(lastChoice('{"kind":"income","accountId":"x"}', accs), { kind: 'income', accountId: 'y' });
+  assert.deepEqual(lastChoice('{"kind":"bogus","accountId":"gone"}', accs), { kind: 'expense', accountId: 'y' });
+  assert.deepEqual(lastChoice(null, accs), { kind: 'expense', accountId: 'y' });
+  assert.deepEqual(lastChoice('{lixo', []), { kind: 'expense', accountId: undefined });
 });

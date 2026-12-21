@@ -338,3 +338,36 @@ export function recurrenceView(recs, txs, today, excluded = new Set(), archived 
   }).sort((a, b) => (a.pending[0] ?? '9').localeCompare(b.pending[0] ?? '9') || a.rec.description.localeCompare(b.rec.description, 'pt-BR'));
   return { rows, income_cents: sum.income, expense_cents: sum.expense };
 }
+
+const descKey = (s) => String(s ?? '').trim().toLocaleLowerCase('pt-BR');
+const newestFirst = (txs) => [...txs].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+
+/** Descrições já usadas, sem repetir (caixa e espaços ignorados), da mais recente; no máximo n. */
+export function recentDescriptions(txs, n = 50) {
+  const seen = new Map();
+  for (const t of newestFirst(txs)) {
+    const k = descKey(t.description);
+    if (k && !seen.has(k)) seen.set(k, t.description.trim());
+    if (seen.size >= n) break;
+  }
+  return [...seen.values()];
+}
+
+/** Lançamento mais recente do mesmo tipo com exatamente essa descrição (caixa e espaços ignorados), ou null. */
+export function lastByDescription(txs, description, kind) {
+  const k = descKey(description);
+  if (!k) return null;
+  return newestFirst(txs).find((t) => t.kind === kind && descKey(t.description) === k) ?? null;
+}
+
+const KINDS = ['expense', 'income', 'transfer'];
+/** Última escolha salva (JSON {kind, accountId}) validada: conta sumida ou arquivada cai na primeira conta ativa. */
+export function lastChoice(raw, accounts) {
+  let s = null;
+  try { s = JSON.parse(raw); } catch { /* lixo no armazenamento: usa o padrão */ }
+  const active = accounts.filter((a) => !a.archived);
+  return {
+    kind: KINDS.includes(s?.kind) ? s.kind : 'expense',
+    accountId: (active.find((a) => a.id === s?.accountId) ?? active[0])?.id,
+  };
+}
