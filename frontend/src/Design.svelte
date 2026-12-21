@@ -77,6 +77,7 @@
   async function ask(danger) {
     last = String(await confirmDialog({ title: danger ? 'Excluir lançamento?' : 'Efetivar agora?', message: danger ? 'Esta ação não pode ser desfeita.' : 'O saldo atual será atualizado.', confirmLabel: danger ? 'Excluir' : 'Efetivar', danger }));
   }
+  const SERIES = { days: 31, actual: [[1, 320000], [5, 820000], [8, 760000], [12, 610000], [15, 590000], [18, 523450]], projected: [[18, 523450], [20, 470000], [25, 400000], [31, 318020]] };
 </script>
 
 <ToastHost />
@@ -172,7 +173,7 @@
 
         <h3>BalanceHero</h3>
         <div class="stack">
-          <BalanceHero now={523450} forecast={318020} done={420000} todo={310000} />
+          <BalanceHero now={523450} forecast={318020} done={420000} todo={310000} series={SERIES} />
           <BalanceHero now={-12000} forecast={88000} done={0} todo={100000} />
         </div>
 

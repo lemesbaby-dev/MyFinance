@@ -1,4 +1,6 @@
 <script>
+  import { flip } from 'svelte/animate';
+  import { slide } from 'svelte/transition';
   import { app, saveCategory, deleteCategory } from './lib/app.svelte.js';
   import FormSheet from './ui/FormSheet.svelte';
   import Card from './ui/Card.svelte';
@@ -12,13 +14,14 @@
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
   import { confirmDialog } from './ui/confirm.js';
-  import { catOf, catMap, catGlyph } from './ui/logic.js';
+  import { catOf, catMap, catGlyph, reduced } from './ui/logic.js';
 
   const KINDS = [['expense', 'Despesas'], ['income', 'Receitas']];
   let form = $state(null); // { id?, name, kind, parent_id }
   let error = $state('');
   let errField = $state('');
   let busy = $state(false);
+  const motion = () => ({ duration: reduced() ? 0 : 200 });
 
   const catColor = $derived(catMap(app.categories.map((c) => c.id)));
   const tops = (kind) => app.categories.filter((c) => c.kind === kind && !c.parent_id && !c.is_system).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
@@ -58,18 +61,24 @@
       <Card pad={false}>
         <ul>
           {#each tops(kind) as c (c.id)}
-            <li>
-              <CategoryDot n={catOf(c.id, catColor)} glyph={catGlyph(c.name)} />
-              <span class="t">{c.name}</span>
-              <IconButton icon="edit" label="Editar {c.name}" tone="muted" onclick={() => open(c)} />
+            <li class="top" animate:flip={motion()} transition:slide={motion()}>
+              <div class="row">
+                <CategoryDot n={catOf(c.id, catColor)} glyph={catGlyph(c.name)} />
+                <span class="t">{c.name}</span>
+                <IconButton icon="edit" label="Editar {c.name}" tone="muted" onclick={() => open(c)} />
+              </div>
+              {#if kids(c.id).length}
+                <ul>
+                  {#each kids(c.id) as k (k.id)}
+                    <li class="row sub" animate:flip={motion()} transition:slide={motion()}>
+                      <CategoryDot n={catOf(k.id, catColor)} glyph={catGlyph(k.name)} size="sm" />
+                      <span class="t">{k.name}</span>
+                      <IconButton icon="edit" label="Editar {k.name}" tone="muted" onclick={() => open(k)} />
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
             </li>
-            {#each kids(c.id) as k (k.id)}
-              <li class="sub">
-                <CategoryDot n={catOf(k.id, catColor)} glyph={catGlyph(k.name)} size="sm" />
-                <span class="t">{k.name}</span>
-                <IconButton icon="edit" label="Editar {k.name}" tone="muted" onclick={() => open(k)} />
-              </li>
-            {/each}
           {/each}
         </ul>
       </Card>
@@ -95,8 +104,8 @@
 <style>
   .sec { display: flex; flex-direction: column; gap: var(--space-3); }
   ul { list-style: none; margin: 0; padding: 0; }
-  li { display: flex; align-items: center; gap: var(--space-3); padding: var(--row-pad); }
-  li + li { border-top: var(--bw-1) solid var(--border-subtle); }
+  .row { display: flex; align-items: center; gap: var(--space-3); padding: var(--row-pad); border-top: var(--bw-1) solid var(--border-subtle); }
+  .top:first-child > .row { border-top: 0; }
   .sub { padding-left: var(--space-8); }
   .t { flex: 1; min-width: 0; font-weight: var(--fw-bold); color: var(--text-strong); }
   .sub .t { font-weight: var(--fw-medium); }

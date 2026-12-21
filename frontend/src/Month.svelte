@@ -1,8 +1,9 @@
 <script>
   import { tick } from 'svelte';
-  import { fly } from 'svelte/transition';
+  import { fly, slide } from 'svelte/transition';
+  import { flip } from 'svelte/animate';
   import { app, setPaid, deleteTx, deleteRecurring, restoreTx } from './lib/app.svelte.js';
-  import { balances, filterTxs, monthView, monthEnd, monthOf, shiftMonth, todayISO } from './lib/finance.js';
+  import { balances, balanceSeries, filterTxs, monthView, monthEnd, monthOf, shiftMonth, todayISO } from './lib/finance.js';
   import { shortDate } from './lib/format.js';
   import TxForm from './TxForm.svelte';
   import Recurrences from './Recurrences.svelte';
@@ -63,6 +64,8 @@
     }
     return o;
   });
+  const series = $derived(month === monthOf(today) ? balanceSeries(app.accounts, app.transactions, today, app.rejectedIds) : null);
+  const motion = () => ({ duration: reduced() ? 0 : 200 });
   const done = $derived(flow.paid);
   const todo = $derived(flow.pending);
   const catColor = $derived(catMap(app.categories.map((c) => c.id)));
@@ -170,7 +173,7 @@
 {#if sub === 'rec'}
 <Recurrences {today} onopen={(id) => (ruleId = id)} />
 {:else}
-<BalanceHero now={nowBal.current_cents} forecast={bal.projected_cents} {done} {todo} forecastLabel="Previsto até {shortDate(until)}" />
+<BalanceHero now={nowBal.current_cents} forecast={bal.projected_cents} {done} {todo} {series} forecastLabel="Previsto até {shortDate(until)}" />
 
 <MonthNav {label} {dir} onprev={() => go(-1)} onnext={() => go(1)} />
 
@@ -201,7 +204,7 @@
 
 {#if view.overdue.length}
   <ListGroup title="Atrasados de meses anteriores" note="{view.overdue.length}">
-    {#each view.overdue as t (t.id)}{@render row(t, true)}{/each}
+    {#each view.overdue as t (t.id)}<div class="slot" animate:flip={motion()} transition:slide={motion()}>{@render row(t, true)}</div>{/each}
   </ListGroup>
 {/if}
 
@@ -217,9 +220,11 @@
     {/if}
   {:else}
     {#each days as d (d.date)}
-      <ListGroup title={d.date === today ? 'Hoje' : shortDate(d.date)} today={d.date === today}>
-        {#each d.items as t (t.id)}{@render row(t, false)}{/each}
-      </ListGroup>
+      <div animate:flip={motion()} transition:slide={motion()}>
+        <ListGroup title={d.date === today ? 'Hoje' : shortDate(d.date)} today={d.date === today}>
+          {#each d.items as t (t.id)}<div class="slot" animate:flip={motion()} transition:slide={motion()}>{@render row(t, false)}</div>{/each}
+        </ListGroup>
+      </div>
     {/each}
   {/if}
 </section>
@@ -267,6 +272,7 @@
   .found p { margin: 0; min-width: 0; font-size: var(--fs-2); color: var(--text-muted); overflow-wrap: anywhere; }
   .found b { color: var(--text-strong); }
   .acts { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); }
+  .slot > :global(.ui-row) { border-radius: inherit; } /* o cantinho arredondado do ListGroup vai para a linha (atrasado tem fundo) */
   .list { display: flex; flex-direction: column; gap: var(--space-2); }
   .mv { display: flex; flex-direction: column; gap: var(--space-4); }
   .closed { margin: var(--space-3) 0 0; font-size: var(--fs-2); color: var(--text-muted); }

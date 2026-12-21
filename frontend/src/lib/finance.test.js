@@ -5,7 +5,7 @@ import { money, parseMoney } from './format.js';
 import {
   addMonths, addDays, occurrences, splitInstallments, balances, monthView, materialize, horizon, shiftMonth, monthEnd,
   validateRule, parseISO, txDoc, isValidISO, validCents, adjustment, filterTxs, rhythm, recurrenceView, nextOccurrence, restartDate,
-  recentDescriptions, lastByDescription, lastChoice,
+  recentDescriptions, lastByDescription, lastChoice, balanceSeries,
 } from './finance.js';
 
 const nbsp = (s) => s.replace(/ /g, ' ');
@@ -458,4 +458,33 @@ test('lastChoice: valida tipo e conta (sumida/arquivada cai na primeira ativa)',
   assert.deepEqual(lastChoice('{"kind":"bogus","accountId":"gone"}', accs), { kind: 'expense', accountId: 'y' });
   assert.deepEqual(lastChoice(null, accs), { kind: 'expense', accountId: 'y' });
   assert.deepEqual(lastChoice('{lixo', []), { kind: 'expense', accountId: undefined });
+});
+
+test('balanceSeries: dia a dia até hoje fecha no saldo atual e a projeção no previsto do mês', () => {
+  const s = balanceSeries(accounts, txs, '2026-10-15');
+  assert.equal(s.days, 31);
+  assert.equal(s.actual.length, 15);
+  assert.deepEqual(s.actual[0], [1, 105000]);
+  assert.deepEqual(s.actual[4], [5, 605000]);
+  assert.deepEqual(s.actual[9], [10, 455000]); // transferência entre ativas não muda o total
+  assert.deepEqual(s.actual.at(-1), [15, balances(accounts, txs, '2026-10-15').current_cents]);
+  assert.deepEqual(s.projected[0], [15, 455000]);
+  assert.deepEqual(s.projected.at(-1), [31, balances(accounts, txs, '2026-10-31').projected_cents]);
+  assert.deepEqual(s.projected.find(([d]) => d === 20), [20, 425000]);
+});
+
+test('balanceSeries: atrasado entra hoje, efetivado de mês anterior entra na largada, arquivada e recusado ficam fora', () => {
+  const accs = [...accounts, { id: 'old', name: 'Velha', type: 'cash', initial_balance_cents: 999, archived: true }];
+  const t = [
+    ...txs,
+    tx({ id: 7, kind: 'expense', amount_cents: 1000, date: '2026-09-01' }),
+    tx({ id: 8, kind: 'income', amount_cents: 2000, date: '2026-09-02', status: 'paid' }),
+    tx({ id: 9, kind: 'income', amount_cents: 7777, date: '2026-10-02', status: 'paid', account_id: 'old' }),
+    tx({ id: 10, kind: 'income', amount_cents: 3000, date: '2026-10-03', status: 'paid' }),
+  ];
+  const s = balanceSeries(accs, t, '2026-10-15', new Set([10]));
+  assert.deepEqual(s.actual[0], [1, 107000]);
+  assert.deepEqual(s.projected[1], [15, s.actual.at(-1)[1] - 1000]);
+  assert.equal(s.actual.at(-1)[1], balances(accs, t, '2026-10-15', new Set([10])).current_cents);
+  assert.equal(s.projected.at(-1)[1], balances(accs, t, '2026-10-31', new Set([10])).projected_cents);
 });
