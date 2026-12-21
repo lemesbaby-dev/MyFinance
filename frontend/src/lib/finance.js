@@ -242,6 +242,34 @@ export function balances(accounts, txs, until, excluded = new Set()) {
   };
 }
 
+/**
+ * Saldo dia a dia do mês de `today` (contas ativas, sem os `excluded`), para a sparkline do hero.
+ * actual: [[dia, centavos]] do dia 1 até hoje; o último ponto é o saldo atual de `balances`.
+ * projected: de hoje ao fim do mês, começando no saldo atual; pendentes vencidos ou de hoje entram em hoje.
+ * Efetivado com data futura conta em hoje (já está no saldo atual).
+ */
+export function balanceSeries(accounts, txs, today, excluded = new Set()) {
+  const first = monthStart(monthOf(today)), end = monthEnd(monthOf(today));
+  const last = +end.slice(8), t0 = +today.slice(8);
+  const live = new Set(accounts.filter((a) => !a.archived && !excluded.has(a.id)).map((a) => a.id));
+  let start = accounts.reduce((s, a) => s + (live.has(a.id) ? a.initial_balance_cents : 0), 0);
+  const paid = new Array(last + 1).fill(0), due = new Array(last + 1).fill(0);
+  for (const t of txs) {
+    if (excluded.has(t.id)) continue;
+    const isPaid = t.status === 'paid';
+    const d = isPaid ? (t.date > today ? today : t.date) : (t.date < today ? today : t.date);
+    if (d > end) continue;
+    const v = movements(t).reduce((s, [acc, x]) => s + (live.has(acc) ? x : 0), 0);
+    if (isPaid && d < first) start += v;
+    else (isPaid ? paid : due)[+d.slice(8)] += v;
+  }
+  const actual = [];
+  for (let d = 1, v = start; d <= t0; d++) actual.push([d, (v += paid[d])]);
+  const projected = [[t0, actual.at(-1)[1]]];
+  for (let d = t0, v = projected[0][1]; d <= last; d++) projected.push([d, (v += due[d])]);
+  return { actual, projected, days: last };
+}
+
 // ---------- visão do mês ----------
 
 /**
