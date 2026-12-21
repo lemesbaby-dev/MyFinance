@@ -3,7 +3,7 @@
   import ProgressBar from './ProgressBar.svelte';
   import Money from './Money.svelte';
   import { moneyText } from './money.js';
-  import { pct, catIndex } from './logic.js';
+  import { pct, catIndex, catGlyph } from './logic.js';
   // items: [{label, cents, n (1..10), glyph}]. Largura relativa à maior; rótulo = participação no total. kind: cor/sinal do valor.
   let { items = [], kind = 'expense' } = $props();
   const total = $derived(items.reduce((s, x) => s + Math.max(0, x.cents), 0));
@@ -15,7 +15,7 @@
   {#each items as it (it.label)}
     <li>
       <div class="h">
-        <span class="l"><CategoryDot n={it.n} glyph={it.glyph} size="sm" />{it.label}</span>
+        <span class="l"><CategoryDot n={it.n} glyph={it.glyph ?? catGlyph(it.label)} size="sm" />{it.label}</span>
         <span class="v"><small>{share(it.cents)}%</small><Money cents={it.cents} {kind} /></span>
       </div>
       <ProgressBar value={it.cents} {max} color="var(--cat-{catIndex(it.n)})" label="{it.label}: {share(it.cents)}% do total, {moneyText(it.cents, kind)}" />

@@ -86,6 +86,10 @@
 
   --shadow-soft:0 6px 18px rgba(94,60,30,.10);
   --shadow-lift:0 14px 36px rgba(94,60,30,.18);
+  --card-inset:inset 0 0 transparent; /* escuro: brilho fino no topo do cartão (a sombra quase some no fundo escuro) */
+  /* hero "pôr do sol": marca suave -> superfície; no escuro vira o equivalente quente (os mesmos tokens já trocam) */
+  --hero-from:var(--brand-soft); --hero-to:var(--surface-raised);
+  --hero-bg:linear-gradient(165deg,var(--hero-from),var(--hero-to) 70%);
 }
 
 /* ---------- CAMADA 2 · SEMÂNTICOS · escuro ---------- */
@@ -118,6 +122,7 @@
     --color-settled:var(--green-300);   --color-settled-soft:#17301F;
     --shadow-soft:0 6px 18px rgba(0,0,0,.35);
     --shadow-lift:0 14px 36px rgba(0,0,0,.5);
+    --card-inset:inset 0 1px 0 rgba(255,245,234,.07);
   }
 }
 :root[data-theme="dark"] {
@@ -148,6 +153,7 @@
   --color-settled:var(--green-300);   --color-settled-soft:#17301F;
   --shadow-soft:0 6px 18px rgba(0,0,0,.35);
   --shadow-lift:0 14px 36px rgba(0,0,0,.5);
+  --card-inset:inset 0 1px 0 rgba(255,245,234,.07);
 }
 
 /* ---------- MODO DALTONISMO · <html data-cvd="on"> · combina com claro/escuro ----------

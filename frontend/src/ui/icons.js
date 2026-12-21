@@ -24,4 +24,14 @@ export const ICONS = {
   'refresh': '<path d="M20 11a8 8 0 0 0-14-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14 4l2-2M20 20v-5h-5"/>',
   'leaf': '<path d="M5 19c0-9 5-14 15-14 0 10-5 15-14 15M5 19c3-5 6-8 10-10"/>',
   'info': '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.8v.1"/>',
+  // glifos de categoria (catGlyph em logic.js); home e wallet acima também servem
+  'cart': '<path d="M3 4h2l2.4 11h10l2-8H6"/><circle cx="9" cy="19" r="1.4"/><circle cx="17" cy="19" r="1.4"/>',
+  'coin': '<circle cx="12" cy="12" r="9"/><path d="M14.5 9.2c-.6-.8-1.5-1.2-2.5-1.2-1.5 0-2.5.8-2.5 2s1 1.7 2.5 2 2.5.8 2.5 2-1 2-2.5 2c-1 0-2-.4-2.5-1.2M12 6v2M12 16v2"/>',
+  'car': '<path d="M4.5 16H3v-4l3-1 2.5-4h7l3.5 4 2 .7V16h-1.5M8.5 16h7"/><circle cx="6.5" cy="16" r="2"/><circle cx="17.5" cy="16" r="2"/>',
+  'heart': '<path d="M12 20s-8-4.6-8-10.2a4.3 4.3 0 0 1 8-2.4 4.3 4.3 0 0 1 8 2.4C20 15.4 12 20 12 20z"/><path d="M8 12h2l1-2 2 4 1-2h2"/>',
+  'food': '<path d="M7 3v18M4 3v5a3 3 0 0 0 6 0V3M18 21V3c-2.5 1-4 4-4 9h4"/>',
+  'ticket': '<path d="M3 7h18v3a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z"/><path d="M14 8v2M14 14v2"/>',
+  'book': '<path d="M5 19V5a2 2 0 0 1 2-2h12v14H7a2 2 0 0 0 0 4h12"/>',
+  'bolt': '<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',
+  'paw': '<circle cx="6.5" cy="10.5" r="1.6"/><circle cx="10" cy="6.5" r="1.6"/><circle cx="14" cy="6.5" r="1.6"/><circle cx="17.5" cy="10.5" r="1.6"/><path d="M8.5 17.5c0-2.6 1.6-5 3.5-5s3.5 2.4 3.5 5c0 1.5-1.6 2-3.5 2s-3.5-.5-3.5-2z"/>',
 };

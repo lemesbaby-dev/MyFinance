@@ -12,7 +12,7 @@
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
   import { confirmDialog } from './ui/confirm.js';
-  import { catOf, catMap } from './ui/logic.js';
+  import { catOf, catMap, catGlyph } from './ui/logic.js';
 
   const KINDS = [['expense', 'Despesas'], ['income', 'Receitas']];
   let form = $state(null); // { id?, name, kind, parent_id }
@@ -59,13 +59,13 @@
         <ul>
           {#each tops(kind) as c (c.id)}
             <li>
-              <CategoryDot n={catOf(c.id, catColor)} />
+              <CategoryDot n={catOf(c.id, catColor)} glyph={catGlyph(c.name)} />
               <span class="t">{c.name}</span>
               <IconButton icon="edit" label="Editar {c.name}" tone="muted" onclick={() => open(c)} />
             </li>
             {#each kids(c.id) as k (k.id)}
               <li class="sub">
-                <CategoryDot n={catOf(k.id, catColor)} size="sm" />
+                <CategoryDot n={catOf(k.id, catColor)} glyph={catGlyph(k.name)} size="sm" />
                 <span class="t">{k.name}</span>
                 <IconButton icon="edit" label="Editar {k.name}" tone="muted" onclick={() => open(k)} />
               </li>

@@ -187,3 +187,12 @@ test('haptic: vibra com suporte; nada sem suporte ou com movimento reduzido', ()
     if (nav) Object.defineProperty(globalThis, 'navigator', nav);
   }
 });
+
+import { catGlyph } from './logic.js';
+import { ICONS } from './icons.js';
+test('catGlyph: palavra-chave sem acento/caixa; sem match = undefined; todo glifo existe', () => {
+  const cases = { Mercado: 'cart', 'Supermercado': 'cart', 'Aluguel': 'home', Casa: 'home', 'Transporte / Uber': 'car', 'COMBUSTÍVEL': 'car', 'Saúde': 'heart', Farmácia: 'heart', iFood: 'food', Restaurantes: 'food', Lazer: 'ticket', Educação: 'book', Escola: 'book', 'Luz': 'bolt', Água: 'bolt', Internet: 'bolt', 'Contas da casa': 'bolt', Salário: 'coin', Pet: 'paw', Pets: 'paw' };
+  for (const [n, g] of Object.entries(cases)) assert.equal(catGlyph(n), g, n);
+  for (const n of ['', null, undefined, 'Outros', 'Luzia', 'Aguardando', 'Peteca']) assert.equal(catGlyph(n), undefined, String(n));
+  for (const n of Object.keys(cases)) assert.ok(ICONS[catGlyph(n)], n);
+});
