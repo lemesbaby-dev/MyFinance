@@ -66,3 +66,9 @@ export function catOf(id, map) {
   for (const c of String(id ?? '')) h = (h * 31 + c.charCodeAt(0)) >>> 0;
   return (h % 9) + 1;
 }
+
+/** Vibração curta de confirmação. Nada sem suporte (iOS, desktop, node) nem com movimento reduzido. */
+export function haptic(pattern) {
+  if (typeof navigator === 'undefined' || reduced()) return;
+  navigator.vibrate?.(pattern);
+}

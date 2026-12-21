@@ -1,5 +1,5 @@
 <script>
-  import { app, saveTx, createInstallments, createRecurrence, editRecurring } from './lib/app.svelte.js';
+  import { app, saveTx, deleteTx, createInstallments, createRecurrence, editRecurring } from './lib/app.svelte.js';
   import { MAX_INSTALLMENTS, MAX_INTERVAL, isValidISO, todayISO } from './lib/finance.js';
   import Scope from './Scope.svelte';
   import FormSheet from './ui/FormSheet.svelte';
@@ -9,6 +9,7 @@
   import Select from './ui/Select.svelte';
   import DatePicker from './ui/DatePicker.svelte';
   import Switch from './ui/Switch.svelte';
+  import { toast } from './ui/toast.js';
 
   // tx = lançamento existente (edição); sem tx = novo. repeating: o novo já abre repetindo (subaba Repetições).
   let { tx = null, onclose, repeating = false } = $props();
@@ -80,9 +81,14 @@
 
   const paidFields = (f) => ({ ...f, status: done ? 'paid' : 'pending', paid_at: done ? (tx?.paid_at ?? date) : null });
 
+  // fn devolve o desfazer, quando há um simples: novo = excluir; edição = regravar como estava.
   async function run(fn) {
     busy = true; error = ''; errField = '';
-    try { await fn(); onclose(); } catch (e) { error = e.message; errField = e.field ?? ''; } finally { busy = false; }
+    try {
+      const undo = await fn();
+      onclose();
+      toast('Lançamento salvo', { tone: 'ok', ...(undo && { actionLabel: 'Desfazer', onaction: () => undo().catch(() => {}) }) });
+    } catch (e) { error = e.message; errField = e.field ?? ''; } finally { busy = false; }
   }
 
   function submit(e) {
@@ -92,18 +98,23 @@
     try { f = fields(); } catch (err) { error = err.message; errField = err.field ?? ''; return; }
     if (editing && recurring && tx.status === 'pending') { askScope = true; return; } // paga: só esta, sem perguntar
     run(async () => {
-      if (editing) return saveTx(tx.id, paidFields(f));
+      if (editing) { const undo = revert(); await saveTx(tx.id, paidFields(f)); return undo; }
       if (kind !== 'transfer' && repeat !== 'none') {
-        return createRecurrence({ ...f, frequency: repeat, interval_n: Number(interval), start_date: date, end_date: endDate || null });
+        await createRecurrence({ ...f, frequency: repeat, interval_n: Number(interval), start_date: date, end_date: endDate || null });
+        return;
       }
-      if (kind === 'expense' && installments > 1) return createInstallments(f, Number(installments));
-      return saveTx(null, paidFields(f));
+      if (kind === 'expense' && installments > 1) { await createInstallments(f, Number(installments)); return; }
+      const id = await saveTx(null, paidFields(f));
+      return () => deleteTx({ id });
     });
   }
 
+  const revert = () => { const { id, ...old } = $state.snapshot(tx); return () => saveTx(id, old); };
+
+  // só "só esta" tem desfazer simples; "esta e as próximas"/"todas" mexem na regra e em várias ocorrências
   function pickScope(scope) {
     askScope = false;
-    run(() => editRecurring(tx, scope, paidFields(fields())));
+    run(async () => { const undo = scope === 'one' && revert(); await editRecurring(tx, scope, paidFields(fields())); return undo; });
   }
 </script>
 

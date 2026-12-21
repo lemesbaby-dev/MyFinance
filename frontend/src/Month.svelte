@@ -1,7 +1,7 @@
 <script>
   import { tick } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { app, setPaid, deleteTx, deleteRecurring } from './lib/app.svelte.js';
+  import { app, setPaid, deleteTx, deleteRecurring, restoreTx } from './lib/app.svelte.js';
   import { balances, filterTxs, monthView, monthEnd, monthOf, shiftMonth, todayISO } from './lib/finance.js';
   import { shortDate } from './lib/format.js';
   import TxForm from './TxForm.svelte';
@@ -24,8 +24,8 @@
   import Sheet from './ui/Sheet.svelte';
   import TextInput from './ui/TextInput.svelte';
   import Select from './ui/Select.svelte';
-  import { confirmDialog } from './ui/confirm.js';
-  import { rowState, groupByDate, catOf, catMap, reduced } from './ui/logic.js';
+  import { toast } from './ui/toast.js';
+  import { rowState, groupByDate, catOf, catMap, reduced, haptic } from './ui/logic.js';
 
   const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
   const FILTERS = [['all', 'Todos'], ['pending', 'Pendentes'], ['paid', 'Efetivados']];
@@ -86,13 +86,25 @@
   }
 
   const guard = (fn) => async (...a) => { error = ''; try { await fn(...a); } catch (e) { error = e.message; } };
-  const toggle = guard((t) => setPaid(t, t.status !== 'paid'));
+  // Desfazer do toast = o "Desfazer" do menu, sobre a versão atual (pode ter mudado enquanto o toast estava na tela).
+  const unpay = (id) => { const c = app.transactions.find((x) => x.id === id); if (c?.status === 'paid') toggle(c); };
+  const toggle = guard(async (t) => {
+    const paid = t.status !== 'paid';
+    await setPaid(t, paid);
+    if (!paid) return;
+    haptic(10);
+    toast('Efetivado', { tone: 'ok', actionLabel: 'Desfazer', onaction: () => unpay(t.id) });
+  });
+  const restore = guard(restoreTx);
+  // Exclusão simples sai na hora, com desfazer; pendente de repetição pergunta o escopo (Scope).
   const removeOne = guard(async (t) => {
     if (t.recurrence_id && t.status === 'pending') { scopeFor = t; return; }
-    const nota = t.recurrence_id ? 'Já efetivado: exclui só este lançamento.' : '';
-    if (await confirmDialog({ title: `Excluir "${t.description}"?`, message: nota, danger: true, confirmLabel: 'Excluir' })) await deleteTx(t);
+    const copy = $state.snapshot(t);
+    await deleteTx(t);
+    haptic([8, 40, 8]);
+    toast('Excluído', { tone: 'ok', actionLabel: 'Desfazer', onaction: () => restore(copy) });
   });
-  const removeScoped = guard(async (scope) => { const t = scopeFor; scopeFor = null; await deleteRecurring(t, scope); });
+  const removeScoped = guard(async (scope) => { const t = scopeFor; scopeFor = null; await deleteRecurring(t, scope); haptic([8, 40, 8]); });
   const refreshToday = () => (today = todayISO());
   // Encerrar tira da tela a linha que abriu o detalhe: sem ter para onde voltar, o foco vai para a subaba atual.
   async function closeRule() {
