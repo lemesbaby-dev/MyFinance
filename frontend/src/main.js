@@ -3,6 +3,9 @@ import './fonts.css';
 import './app.css';
 import { mount } from 'svelte';
 import App from './App.svelte';
+import { applyTheme } from './lib/theme.js';
+
+applyTheme(); // <meta theme-color> segue o tema escolhido já na abertura (theme-init.js roda antes do CSS e não lê a cor)
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});

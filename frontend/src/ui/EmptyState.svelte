@@ -1,12 +1,14 @@
 <script>
   import Icon from './Icon.svelte';
   import Button from './Button.svelte';
+  import Illustration from './Illustration.svelte';
   // Orientação + ação opcional (actionLabel/onaction). tone: brand | forecast | danger. ErrorState reusa com tone=danger.
-  let { icon = 'leaf', title, text = '', tone = 'brand', actionLabel = '', onaction, role } = $props();
+  // art: leaf | safe | calendar troca o ícone por uma ilustração (Illustration.svelte).
+  let { icon = 'leaf', art = '', title, text = '', tone = 'brand', actionLabel = '', onaction, role } = $props();
 </script>
 
 <div class="ui-state" {role}>
-  <span class="art {tone}"><Icon name={icon} size="lg" /></span>
+  {#if art}<Illustration name={art} />{:else}<span class="art {tone}"><Icon name={icon} size="lg" /></span>{/if}
   <h2>{title}</h2>
   {#if text}<p>{text}</p>{/if}
   {#if actionLabel}<Button onclick={onaction}>{actionLabel}</Button>{/if}

@@ -43,7 +43,7 @@
 {/snippet}
 
 {#if !view.rows.length}
-  <EmptyState icon="refresh" title="Nenhuma repetição ainda" text="Aluguel, salário, academia: lance uma vez e o MyFinance repete para você." />
+  <EmptyState art="calendar" title="Nenhuma repetição ainda" text="Aluguel, salário, academia: lance uma vez e o MyFinance repete para você." />
 {:else}
   <Card>
     <p class="cap">Próximos 30 dias</p>

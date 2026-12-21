@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, hasSession, clearSession, setUnauthorizedHandler } from './lib/api.js';
   import * as db from './lib/db.js';
   import * as session from './lib/session.js';
@@ -21,6 +21,7 @@
   import Button from './ui/Button.svelte';
   import Skeleton from './ui/Skeleton.svelte';
   import EmptyState from './ui/EmptyState.svelte';
+  import { reduced } from './ui/logic.js';
 
   const TABS = [['month', 'Mês', 'home'], ['accounts', 'Contas', 'wallet'], ['categories', 'Categorias', 'tag'], ['more', 'Mais', 'sliders']];
 
@@ -131,6 +132,13 @@
     needLogin = true;
   }
 
+  // Troca de aba: cross-fade curto (app.css); cabeçalho e tab bar ficam parados (view-transition-name). Sem suporte ou com movimento reduzido, troca direto.
+  function go(k) {
+    if (k === tab) return;
+    if (!document.startViewTransition || reduced()) { tab = k; return; }
+    document.startViewTransition(() => { tab = k; return tick(); });
+  }
+
   setUnauthorizedHandler(() => { needLogin = true; app.ready = false; }); // sessão vencida/revogada; dados locais ficam
 
   onMount(() => { if (!needLogin) boot(); });
@@ -165,7 +173,7 @@
           {#if app.status.rejected}{#if !app.status.online || app.status.offline || app.status.error || pend} · {/if}<strong>{notice}</strong>{#if !app.status.conflicts} (veja em Mais){/if}{/if}
         </Banner>
       {/if}
-      <Header title={TABS.find(([k]) => k === tab)[1]} sync={syncDot} />
+      <div class="head"><Header title={TABS.find(([k]) => k === tab)[1]} sync={syncDot} /></div>
       {#if waitingData}
         <Skeleton kind="row" count={2} />
         <p class="muted wait">Buscando seus dados… <Button variant="ghost" size="sm" onclick={startFresh}>Começar do zero</Button></p>
@@ -175,7 +183,7 @@
       {:else if tab === 'categories'}<Categories />
       {:else}<More onlogout={logout} ondelete={deleteAccount} onreset={resetData} />{/if}
     </main>
-    <div class="tabs"><TabBar label="Seções" tabs={tabbed} value={tab} onselect={(k) => (tab = k)} /></div>
+    <div class="tabs"><TabBar label="Seções" tabs={tabbed} value={tab} onselect={go} /></div>
   </div>
 {/if}
 <ConfirmHost />
@@ -185,5 +193,6 @@
   .shell main { max-width: 42rem; margin: 0 auto; padding: var(--space-4) var(--space-4) calc(var(--tabbar-h) + var(--space-16)); display: flex; flex-direction: column; gap: var(--space-4); }
   .center { max-width: 26rem; margin: 0 auto; padding: var(--space-12) var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
   .center p, .wait { margin: 0; }
-  .tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: var(--z-tabbar); }
+  .tabs { position: fixed; left: var(--tabbar-gap); right: var(--tabbar-gap); bottom: calc(var(--tabbar-gap) + env(safe-area-inset-bottom)); max-width: 30rem; margin: 0 auto; z-index: var(--z-tabbar); view-transition-name: tabbar; }
+  .head { view-transition-name: header; }
 </style>
