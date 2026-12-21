@@ -19,5 +19,5 @@
 {/if}
 
 <style>
-  .host { position: fixed; left: var(--space-4); right: var(--space-4); bottom: calc(var(--tabbar-h) + var(--space-3) + env(safe-area-inset-bottom)); max-width: 28rem; margin: 0 auto; z-index: var(--z-toast); }
+  .host { position: fixed; left: var(--space-4); right: var(--space-4); bottom: calc(var(--tabbar-h) + var(--btn-h) + var(--space-6) + env(safe-area-inset-bottom)); max-width: 28rem; margin: 0 auto; z-index: var(--z-toast); }
 </style>
