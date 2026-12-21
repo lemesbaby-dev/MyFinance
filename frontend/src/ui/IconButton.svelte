@@ -8,7 +8,8 @@
 <button class="ui-iconbtn {tone}" {type} {disabled} aria-label={label} title={label} {onclick} {onkeydown} aria-haspopup={haspopup} aria-expanded={expanded} aria-controls={controls}><Icon name={icon} /></button>
 
 <style>
-  .ui-iconbtn { width: var(--tap); height: var(--tap); border-radius: var(--radius-2); border: 0; background: transparent; color: var(--text-strong); display: grid; place-items: center; flex: none; }
+  .ui-iconbtn { width: var(--tap); height: var(--tap); border-radius: var(--radius-2); border: 0; background: transparent; color: var(--text-strong); display: grid; place-items: center; flex: none; transition: transform var(--dur-fast) var(--ease-out); }
+  .ui-iconbtn:active:not(:disabled) { transform: scale(.97); }
   .soft { background: var(--surface-sunken); }
   .brand { background: var(--btn-primary-bg); color: var(--btn-primary-fg); }
   .muted { color: var(--text-muted); }

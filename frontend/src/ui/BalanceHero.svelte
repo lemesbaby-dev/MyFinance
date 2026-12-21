@@ -13,8 +13,8 @@
 
 <div class="ui-hero">
   <div class="cols">
-    <div><span class="cap">{nowLabel}</span><Money cents={now} size="lg" /></div>
-    <div class="end"><span class="cap">{forecastLabel}</span><Money cents={forecast} kind="forecast" size="lg" /></div>
+    <div><span class="cap">{nowLabel}</span><Money cents={now} size="lg" animate /></div>
+    <div class="end"><span class="cap">{forecastLabel}</span><Money cents={forecast} kind="forecast" size="lg" animate /></div>
   </div>
   <div class="trail" role="img" aria-label={desc} style:--p="{p}%">
     <span class="rail"></span><span class="fill"></span>
