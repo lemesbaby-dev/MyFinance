@@ -10,7 +10,7 @@
   import Money from './ui/Money.svelte';
   import Badge from './ui/Badge.svelte';
   import EmptyState from './ui/EmptyState.svelte';
-  import { catOf, catMap } from './ui/logic.js';
+  import { catOf, catMap, catGlyph } from './ui/logic.js';
 
   // onopen(id): abre o detalhe da repetição. Criar é pelo botão "Nova repetição" da aba Mês.
   let { today, onopen } = $props();
@@ -26,7 +26,7 @@
 {#snippet row(r)}
   <div role="listitem">
     <button type="button" class="row" class:late={r.overdue} class:off={r.ended} onclick={() => onopen(r.rec.id)}>
-      <CategoryDot n={r.rec.category_id ? catOf(r.rec.category_id, catColor) : 0} glyph={r.rec.kind === 'income' ? 'down' : 'tag'} />
+      <CategoryDot n={r.rec.category_id ? catOf(r.rec.category_id, catColor) : 0} glyph={catGlyph(app.categories.find((c) => c.id === r.rec.category_id)?.name) ?? (r.rec.kind === 'income' ? 'down' : 'tag')} />
       <span class="main"><span class="t">{r.rec.description}</span><span class="m">{rhythm(r.rec)} · {accName(r.rec.account_id)}</span></span>
       <Money cents={r.rec.amount_cents} kind={r.rec.kind} />
       <span class="tags">
